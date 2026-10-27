@@ -307,6 +307,155 @@ void main() {
     }
   });
 
+  test('MCP turn sends scoped capabilities and preserves connector selections', () async {
+    final harness = await _startMessagingHarness();
+    final controller = ChatThreadController(room: harness.room);
+    addTearDown(controller.dispose);
+    addTearDown(harness.dispose);
+    await harness.room.messaging.enable();
+    await _waitUntil(() => harness.room.messaging.remoteParticipants.isNotEmpty);
+    var calls = 0;
+    final connector = Connector(
+      name: 'MCP',
+      server: MCPServer(serverLabel: 'MCP', serverUrl: 'https://api.example/proxy-request'),
+      prepareServer: () async {
+        calls++;
+        return MCPServer(serverLabel: 'MCP', serverUrl: 'https://api.example/proxy-request', authorization: 'msp1.scoped-$calls');
+      },
+    );
+    controller.setMcpConnectorSelected(connector, true);
+    expect(await controller.mcpTurnConfigFactory(supportsMcp: true)(), isNull);
+    controller.toggleToolkit('mcp');
+    expect(await controller.mcpTurnConfigFactory(supportsMcp: false)(), isNull);
+    expect(calls, 0);
+    for (var turn = 1; turn <= 2; turn++) {
+      final mcp = await controller.mcpTurnConfigFactory(supportsMcp: true)();
+      await controller.sendMessageToParticipant(
+        participant: harness.room.messaging.remoteParticipants.first,
+        path: 'thread',
+        message: ChatMessage(id: 'message-$turn', text: 'hello'),
+        useAgentMessages: true,
+        mcp: mcp,
+      );
+      final request = harness.server.requests.last.input;
+      expect(request.toString(), contains('msp1.scoped-$turn'));
+      expect(request.toString(), contains('meshagent.agent.turn.start'));
+      expect(controller.isMcpConnectorSelected(connector), isTrue);
+      expect(connector.server.authorization, isNull);
+    }
+    expect(calls, 2);
+    expect(harness.server.requests.where((request) => request.tool == 'send'), hasLength(2));
+  });
+
+  test('failed MCP preparation aborts the turn without returning a partial config', () async {
+    final controller = ChatThreadController(room: null);
+    addTearDown(controller.dispose);
+    controller.toggleToolkit('mcp');
+    controller.setMcpConnectorSelected(
+      Connector(
+        name: 'MCP',
+        server: MCPServer(serverLabel: 'MCP'),
+        prepareServer: () async => throw StateError('mint rejected'),
+      ),
+      true,
+    );
+    await expectLater(controller.mcpTurnConfigFactory(supportsMcp: true)(), throwsStateError);
+  });
+
+  test('queued sends mint after the recipient arrives and retain their selected connector', () async {
+    final harness = await _startMessagingHarness();
+    final controller = ChatThreadController(room: harness.room);
+    final document = _createThreadDocument();
+    addTearDown(controller.dispose);
+    addTearDown(document.dispose);
+    addTearDown(harness.dispose);
+    await harness.room.messaging.enable();
+    await _waitUntil(() => harness.room.messaging.remoteParticipants.isNotEmpty);
+    _insertElement(
+      document: document,
+      targetId: _membersElement(document).id,
+      tagName: 'member',
+      elementId: 'member-offline',
+      attributes: {'name': 'offline'},
+    );
+    var calls = 0;
+    final connector = Connector(
+      name: 'original',
+      server: MCPServer(serverLabel: 'original'),
+      prepareServer: () async {
+        calls++;
+        return MCPServer(serverLabel: 'original', authorization: 'msp1.fresh-at-delivery');
+      },
+    );
+    controller.toggleToolkit('mcp');
+    controller.setMcpConnectorSelected(connector, true);
+    final pending = controller.send(
+      thread: document,
+      path: 'thread',
+      message: const ChatMessage(id: 'queued', text: 'hello'),
+      remoteStoreParticipantName: 'offline',
+      storeLocally: false,
+      useAgentMessages: true,
+      prepareMcp: controller.mcpTurnConfigFactory(supportsMcp: true),
+    );
+    await _waitUntil(() => controller.hasPendingSendWait('thread'));
+    expect(calls, 0);
+    expect(harness.server.requests.where((request) => request.tool == 'send'), isEmpty);
+    controller.clearMcpConnectorSelections();
+    controller.setMcpConnectorSelected(
+      Connector(
+        name: 'later',
+        server: MCPServer(serverLabel: 'later'),
+        prepareServer: () async => throw StateError('wrong selection'),
+      ),
+      true,
+    );
+    await harness.server.sendParticipantAttributes(harness.pair.serverProtocol, {'name': 'offline', 'supports_agent_messages': true});
+    await pending.timeout(const Duration(seconds: 2));
+    expect(calls, 1);
+    expect(harness.server.requests.last.input.toString(), contains('msp1.fresh-at-delivery'));
+    expect(harness.server.requests.last.input.toString(), contains('original'));
+    expect(harness.server.requests.last.input.toString(), isNot(contains('later')));
+  });
+
+  test('steering does not mint an unused MCP credential', () async {
+    final harness = await _startMessagingHarness();
+    final controller = ChatThreadController(room: harness.room);
+    final document = _createThreadDocument();
+    addTearDown(controller.dispose);
+    addTearDown(document.dispose);
+    addTearDown(harness.dispose);
+    await harness.room.messaging.enable();
+    await _waitUntil(() => harness.room.messaging.remoteParticipants.isNotEmpty);
+    _insertElement(
+      document: document,
+      targetId: _membersElement(document).id,
+      tagName: 'member',
+      elementId: 'member-assistant',
+      attributes: {'name': 'assistant'},
+    );
+    await harness.server.sendParticipantAttributes(harness.pair.serverProtocol, {'name': 'assistant', 'supports_agent_messages': true});
+    await _waitUntil(() => controller.getAgentParticipants(document).isNotEmpty);
+    var calls = 0;
+    await controller.send(
+      thread: document,
+      path: 'thread',
+      message: const ChatMessage(id: 'steering', text: 'change direction'),
+      messageType: 'steer',
+      turnId: 'active-turn',
+      remoteStoreParticipantName: 'assistant',
+      storeLocally: false,
+      useAgentMessages: true,
+      prepareMcp: () async {
+        calls++;
+        throw StateError('unavailable mint endpoint');
+      },
+    );
+    expect(calls, 0);
+    expect(harness.server.requests.last.input.toString(), contains('meshagent.agent.turn.steer'));
+    expect(harness.server.requests.last.input.toString(), contains('active-turn'));
+  });
+
   test('ChatThreadController.send deduplicates recipients for duplicate thread members', () async {
     final harness = await _startMessagingHarness();
     final controller = ChatThreadController(room: harness.room);
