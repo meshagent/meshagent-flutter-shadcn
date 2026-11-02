@@ -45,12 +45,22 @@ class _PbWebsitePreviewFrameState extends State<PbWebsitePreviewFrame> {
         ..style.width = '100%'
         ..style.height = '100%'
         ..style.backgroundColor = 'white';
+      // Inline and app-origin content must not inherit the application's origin.
+      final hasSeparateOrigin =
+          url != null &&
+          (url.scheme == 'https' || url.scheme == 'http') &&
+          url.hasAuthority &&
+          url.host.isNotEmpty &&
+          web.URL(url.toString()).origin != web.window.location.origin;
+      iframe.setAttribute(
+        'sandbox',
+        '${hasSeparateOrigin ? 'allow-same-origin ' : ''}allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox',
+      );
       if (url != null) {
         iframe.src = url.toString();
       } else {
         iframe.srcdoc = (htmlDocument ?? '').toJS;
       }
-      iframe.setAttribute('sandbox', 'allow-same-origin allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox');
       _iframe = iframe;
       _applyPointerEvents();
       return iframe;
