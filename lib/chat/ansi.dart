@@ -41,57 +41,42 @@ String _stripNonSgrCsi(String s) {
 }
 
 String _normalizeControlChars(String s) {
-  final out = <int>[];
-  var cursor = 0;
-
-  void insertAtCursor(int code) {
-    if (cursor == out.length) {
-      out.add(code);
-    } else {
-      out.insert(cursor, code);
-    }
-    cursor++;
-  }
-
-  void insertCaretControl(int code) {
-    insertAtCursor(0x5E);
-    final caret = code == 0x7F ? 0x3F : (code + 0x40);
-    insertAtCursor(caret);
-  }
+  // Keep the text after the cursor reversed so insertions, overwrites and
+  // backspaces never shift a retained suffix. Each input unit adds at most two
+  // prefix units, so moving the prefix on CR is amortized linear as well.
+  final beforeCursor = <int>[];
+  final afterCursor = <int>[];
 
   for (final code in s.codeUnits) {
     switch (code) {
-      case 0x08:
-        if (cursor > 0) {
-          cursor--;
-          out.removeAt(cursor);
+      case 0x08: // backspace deletes the preceding code unit
+        if (beforeCursor.isNotEmpty) {
+          beforeCursor.removeLast();
         }
         break;
-      case 0x0D:
-        cursor = 0;
+      case 0x0D: // carriage return rewinds the entire normalized output
+        afterCursor.addAll(beforeCursor.reversed);
+        beforeCursor.clear();
         break;
       default:
         if ((code < 0x20 || code == 0x7F) && code != 0x1B) {
           if (code == 0x0A || code == 0x09) {
-            insertAtCursor(code);
+            beforeCursor.add(code);
+          } else {
+            beforeCursor.add(0x5E); // ^
+            beforeCursor.add(code == 0x7F ? 0x3F : code + 0x40);
           }
-          if (code != 0x0A && code != 0x09) {
-            insertCaretControl(code);
-          }
-          break;
-        }
-
-        if (cursor == out.length) {
-          out.add(code);
         } else {
-          out[cursor] = code;
+          if (afterCursor.isNotEmpty) {
+            afterCursor.removeLast();
+          }
+          beforeCursor.add(code);
         }
-        cursor++;
         break;
     }
   }
 
-  return String.fromCharCodes(out);
+  return String.fromCharCodes(beforeCursor.followedBy(afterCursor.reversed));
 }
 
 void _applySgr(List<int> p, void Function(TextStyle Function(TextStyle)) set) {
