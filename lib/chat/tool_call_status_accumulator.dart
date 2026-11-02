@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'tool_argument_search.dart';
+
 class ToolCallStatusSnapshot {
   const ToolCallStatusSnapshot({
     required this.itemId,
@@ -145,63 +147,9 @@ class ApplyPatchStatusInfo {
   final PatchLineCounts? counts;
 }
 
-String? applyPatchTextFromArguments(Object? value) {
-  if (value is String) {
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : value;
-  }
-  if (value is Map) {
-    for (final key in const <String>["patch", "input", "diff"]) {
-      final text = applyPatchTextFromArguments(value[key]);
-      if (text != null) {
-        return text;
-      }
-    }
-    for (final nested in value.values) {
-      final text = applyPatchTextFromArguments(nested);
-      if (text != null) {
-        return text;
-      }
-    }
-  }
-  if (value is Iterable) {
-    for (final nested in value) {
-      final text = applyPatchTextFromArguments(nested);
-      if (text != null) {
-        return text;
-      }
-    }
-  }
-  return null;
-}
+String? applyPatchTextFromArguments(Object? value) => findToolArgumentText(value);
 
-String? applyPatchPathFromArguments(Object? value) {
-  if (value is Map) {
-    final path = value["path"];
-    if (path is String && path.trim().isNotEmpty) {
-      return path.trim();
-    }
-    final operationPath = applyPatchPathFromArguments(value["operation"]);
-    if (operationPath != null) {
-      return operationPath;
-    }
-    for (final nested in value.values) {
-      final nestedPath = applyPatchPathFromArguments(nested);
-      if (nestedPath != null) {
-        return nestedPath;
-      }
-    }
-  }
-  if (value is Iterable) {
-    for (final nested in value) {
-      final nestedPath = applyPatchPathFromArguments(nested);
-      if (nestedPath != null) {
-        return nestedPath;
-      }
-    }
-  }
-  return null;
-}
+String? applyPatchPathFromArguments(Object? value) => findToolArgumentPath(value);
 
 String? applyPatchPathFromText(String patch) {
   final filePattern = RegExp(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$");

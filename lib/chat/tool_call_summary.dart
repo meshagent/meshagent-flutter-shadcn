@@ -3,6 +3,8 @@ import 'dart:convert';
 import 'package:meshagent_flutter_shadcn/code_language_resolver.dart';
 import 'package:path/path.dart' as p;
 
+import 'tool_argument_search.dart';
+
 const Set<String> _connectors = {'&&', '||', '|', ';'};
 const Set<String> _shellNames = {'bash', 'zsh', 'sh'};
 const Set<String> _powerShellNames = {'powershell', 'powershell.exe', 'pwsh', 'pwsh.exe'};
@@ -801,38 +803,8 @@ String? _resultString(Object? value, String name) {
   return null;
 }
 
-String? _nestedStringArgument(Object? value, Set<String> names) {
-  if (value is String) {
-    final trimmed = value.trim();
-    return trimmed.isEmpty ? null : value;
-  }
-  if (value is Map) {
-    for (final entry in value.entries) {
-      final key = entry.key?.toString().trim().toLowerCase();
-      if (key != null && names.contains(key)) {
-        final nested = _nestedStringArgument(entry.value, names);
-        if (nested != null) {
-          return nested;
-        }
-      }
-    }
-    for (final entry in value.entries) {
-      final nested = _nestedStringArgument(entry.value, names);
-      if (nested != null) {
-        return nested;
-      }
-    }
-  }
-  if (value is Iterable) {
-    for (final item in value) {
-      final nested = _nestedStringArgument(item, names);
-      if (nested != null) {
-        return nested;
-      }
-    }
-  }
-  return null;
-}
+String? _nestedStringArgument(Object? value, Set<String> names) =>
+    findToolArgumentText(value, preferredKeys: names.toList(), normalizeKeys: true);
 
 String _withOptionalSuffix(String prefix, String? suffix) {
   return suffix == null ? prefix : '$prefix: $suffix';
