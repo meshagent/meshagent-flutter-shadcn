@@ -1,10 +1,11 @@
 import 'package:flutter/material.dart';
 
 class PbWebsitePreviewFrame extends StatelessWidget {
-  const PbWebsitePreviewFrame({super.key, this.htmlDocument, this.url}) : assert(htmlDocument != null || url != null);
+  const PbWebsitePreviewFrame({super.key, this.htmlDocument, this.url, this.storageScope}) : assert(htmlDocument != null || url != null);
 
   final String? htmlDocument;
   final Uri? url;
+  final String? storageScope;
 
   @override
   Widget build(BuildContext context) {

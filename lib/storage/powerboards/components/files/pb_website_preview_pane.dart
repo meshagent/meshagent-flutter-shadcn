@@ -12,6 +12,7 @@ class PbWebsitePreviewPane extends StatelessWidget {
     required this.title,
     this.previewHtml,
     this.previewUrl,
+    this.storageScope,
     this.onOpenSite,
     this.onDownloadZip,
     this.onClose,
@@ -20,6 +21,7 @@ class PbWebsitePreviewPane extends StatelessWidget {
   final String title;
   final String? previewHtml;
   final Uri? previewUrl;
+  final String? storageScope;
   final VoidCallback? onOpenSite;
   final VoidCallback? onDownloadZip;
   final VoidCallback? onClose;
@@ -70,7 +72,7 @@ class PbWebsitePreviewPane extends StatelessWidget {
             ),
           ),
           Expanded(
-            child: PbWebsitePreviewFrame(htmlDocument: previewHtml, url: previewUrl),
+            child: PbWebsitePreviewFrame(htmlDocument: previewHtml, url: previewUrl, storageScope: storageScope),
           ),
         ],
       ),
