@@ -10,6 +10,59 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 import 'dart:convert';
 
 void main() {
+  for (final inventory in [false, true]) {
+    testWidgets('service-account search uses ${inventory ? 'full paginated inventory' : 'default visibility'}', (tester) async {
+      final queries = <Map<String, String>>[];
+      final client = Meshagent(
+        baseUrl: 'http://example.test',
+        token: 'test-token',
+        client: MockClient((request) async {
+          expect(request.url.path, '/accounts/projects/project-1/service-accounts');
+          final query = request.url.queryParameters;
+          queries.add(query);
+          final secondPage = query['continuation_token'] != null;
+          return http.Response(
+            jsonEncode({
+              'service_accounts': [
+                {
+                  'id': secondPage ? 'second-account' : 'first-account',
+                  'project_id': 'project-1',
+                  'name': secondPage ? 'worker-2' : 'worker-1',
+                  'key': secondPage ? 'worker-2' : 'worker-1',
+                },
+              ],
+              if (!secondPage) 'continuation_token': 'next-page',
+            }),
+            200,
+          );
+        }),
+      );
+      await tester.pumpWidget(
+        ShadApp(
+          home: Scaffold(
+            body: SelectSubjects(
+              client: client,
+              projectId: 'project-1',
+              allowedTypes: const {SelectSubjectType.serviceAccount},
+              includeAllProjectServiceAccounts: inventory,
+              onChanged: (_) {},
+            ),
+          ),
+        ),
+      );
+      final search = tester.widget<MultiSelectAutocomplete>(find.byType(MultiSelectAutocomplete));
+      final results = await search.search('worker');
+      expect(results, ['service_account:first-account', if (inventory) 'service_account:second-account']);
+      expect(queries, hasLength(inventory ? 2 : 1));
+      for (final query in queries) {
+        expect(query['view'], inventory ? 'all' : null);
+        expect(query['filter'], 'worker');
+      }
+      if (inventory) expect(queries.last['continuation_token'], 'next-page');
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   testWidgets('public principal is selectable without creating or looking up a user', (tester) async {
     final selected = <AccessSubject>[];
     final client = Meshagent(

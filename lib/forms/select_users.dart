@@ -208,6 +208,7 @@ class SelectSubjects extends StatefulWidget {
     this.allowNewUserEmail = false,
     this.maxSelected,
     this.placeholder,
+    this.includeAllProjectServiceAccounts = false,
   });
 
   final Meshagent client;
@@ -222,6 +223,9 @@ class SelectSubjects extends StatefulWidget {
   final bool allowNewUserEmail;
   final int? maxSelected;
   final Widget? placeholder;
+
+  /// Use the project inventory, which requires service-account inventory permission.
+  final bool includeAllProjectServiceAccounts;
 
   @override
   State<SelectSubjects> createState() => _SelectSubjectsState();
@@ -489,19 +493,29 @@ class _SelectSubjectsState extends State<SelectSubjects> {
     }
     if (widget.allowedTypes.contains(SelectSubjectType.serviceAccount)) {
       futures.add(() async {
-        final page = await widget.client.listServiceAccountsPage(widget.projectId, pageSize: 100, filter: query);
-        options.addAll(
-          page.serviceAccounts.map(
-            (serviceAccount) => _optionFromSubject(
-              AccessSubject(
-                type: 'service_account',
-                id: serviceAccount.id,
-                name: serviceAccount.displayName ?? serviceAccount.name,
-                email: serviceAccount.email,
+        String? continuationToken;
+        do {
+          final page = await widget.client.listServiceAccountsPage(
+            widget.projectId,
+            pageSize: 100,
+            continuationToken: continuationToken,
+            filter: query,
+            view: widget.includeAllProjectServiceAccounts ? 'all' : null,
+          );
+          options.addAll(
+            page.serviceAccounts.map(
+              (serviceAccount) => _optionFromSubject(
+                AccessSubject(
+                  type: 'service_account',
+                  id: serviceAccount.id,
+                  name: serviceAccount.displayName ?? serviceAccount.name,
+                  email: serviceAccount.email,
+                ),
               ),
             ),
-          ),
-        );
+          );
+          continuationToken = page.continuationToken;
+        } while (widget.includeAllProjectServiceAccounts && continuationToken != null);
       }());
     }
 
