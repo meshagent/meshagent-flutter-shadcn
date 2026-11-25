@@ -77,6 +77,7 @@ import 'package:uuid/uuid.dart';
 import 'chat.dart';
 import 'agent_stream_accumulator.dart';
 import 'realtime_audio_output.dart';
+import 'tool_argument_search.dart';
 import 'tool_call_summary.dart';
 import 'tool_call_rendering.dart';
 import 'usage_footer_tooltip.dart';
@@ -5109,38 +5110,8 @@ int _compareDatasetThreadRows(Map<String, Object?> left, Map<String, Object?> ri
   return (left['item_id']?.toString() ?? '').compareTo(right['item_id']?.toString() ?? '');
 }
 
-String? _firstNestedStringValue(Object? value, Set<String> keys) {
-  if (value is String) {
-    final normalized = value.trim();
-    return normalized.isEmpty ? null : value;
-  }
-  if (value is Map) {
-    for (final entry in value.entries) {
-      final key = entry.key?.toString().trim().toLowerCase();
-      if (key != null && keys.contains(key)) {
-        final nested = _firstNestedStringValue(entry.value, keys);
-        if (nested != null) {
-          return nested;
-        }
-      }
-    }
-    for (final entry in value.entries) {
-      final nested = _firstNestedStringValue(entry.value, keys);
-      if (nested != null) {
-        return nested;
-      }
-    }
-  }
-  if (value is List) {
-    for (final item in value) {
-      final nested = _firstNestedStringValue(item, keys);
-      if (nested != null) {
-        return nested;
-      }
-    }
-  }
-  return null;
-}
+String? _firstNestedStringValue(Object? value, Set<String> keys) =>
+    findToolArgumentText(value, preferredKeys: keys.toList(), normalizeKeys: true, listsOnly: true);
 
 Map<String, Object?>? _toolArgumentsFromDeltaText({required String tool, required Map<String, Object?>? current, required String text}) {
   final trimmedText = text.trim();

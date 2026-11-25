@@ -66,18 +66,11 @@ String _injectWebsitePreviewBootstrap({required String rawHtml, required Map<Str
   const bootstrapScript = r'''
 (function () {
   const pagesScriptId = 'pb-website-preview-pages';
-  const pagesStorageKey = 'pbWebsitePreviewPages';
-  const pendingFragmentKey = 'pbWebsitePreviewPendingFragment';
+  const fragmentScriptId = 'pb-website-preview-fragment';
   const registryElement = document.getElementById(pagesScriptId);
-  const inlinePagesJson = registryElement ? (registryElement.textContent || '') : '';
-  const cachedPagesJson = window.sessionStorage ? (sessionStorage.getItem(pagesStorageKey) || '') : '';
-  const pagesJson = inlinePagesJson || cachedPagesJson;
+  const pagesJson = registryElement ? (registryElement.textContent || '') : '';
   if (!pagesJson) {
     return;
-  }
-
-  if (window.sessionStorage) {
-    sessionStorage.setItem(pagesStorageKey, pagesJson);
   }
 
   let rawPages;
@@ -90,7 +83,7 @@ String _injectWebsitePreviewBootstrap({required String rawHtml, required Map<Str
   const bootstrapSource = (document.currentScript && document.currentScript.textContent) || '';
   const escapedBootstrapSource = bootstrapSource.replace(/<\/script/gi, '<\\/script');
 
-  function wrapHtml(rawHtml) {
+  function wrapHtml(rawHtml, fragment) {
     const escapedPagesJson = pagesJson.replace(/<\/script/gi, '<\\/script');
     const registryScriptTag =
       '<scr' +
@@ -101,7 +94,9 @@ String _injectWebsitePreviewBootstrap({required String rawHtml, required Map<Str
       '</scr' +
       'ipt>';
     const bootstrapScriptTag = '<scr' + 'ipt>' + escapedBootstrapSource + '</scr' + 'ipt>';
-    const injection = registryScriptTag + bootstrapScriptTag;
+    const fragmentJson = JSON.stringify(fragment || '').replace(/<\/script/gi, '<\\/script');
+    const fragmentScriptTag = '<scr' + 'ipt id="' + fragmentScriptId + '" type="application/json">' + fragmentJson + '</scr' + 'ipt>';
+    const injection = registryScriptTag + fragmentScriptTag + bootstrapScriptTag;
 
     if (rawHtml.indexOf('</body>') >= 0) {
       return rawHtml.replace('</body>', injection + '</body>');
@@ -148,17 +143,8 @@ String _injectWebsitePreviewBootstrap({required String rawHtml, required Map<Str
       return;
     }
 
-    if (window.sessionStorage) {
-      sessionStorage.setItem(pagesStorageKey, pagesJson);
-      if (fragment) {
-        sessionStorage.setItem(pendingFragmentKey, fragment);
-      } else {
-        sessionStorage.removeItem(pendingFragmentKey);
-      }
-    }
-
     document.open();
-    document.write(wrapHtml(nextRawHtml));
+    document.write(wrapHtml(nextRawHtml, fragment));
     document.close();
   };
 
@@ -182,14 +168,13 @@ String _injectWebsitePreviewBootstrap({required String rawHtml, required Map<Str
     }
   });
 
-  if (window.sessionStorage) {
-    const pendingFragment = sessionStorage.getItem(pendingFragmentKey);
-    if (pendingFragment !== null) {
-      sessionStorage.removeItem(pendingFragmentKey);
-      requestAnimationFrame(function () {
-        window.__pbWebsitePreviewApplyFragment(pendingFragment);
-      });
-    }
+  const fragmentElement = document.getElementById(fragmentScriptId);
+  if (fragmentElement) {
+    let pendingFragment = '';
+    try { pendingFragment = JSON.parse(fragmentElement.textContent || '""'); } catch (_) {}
+    requestAnimationFrame(function () {
+      window.__pbWebsitePreviewApplyFragment(pendingFragment);
+    });
   }
 })();
 ''';

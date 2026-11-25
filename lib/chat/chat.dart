@@ -1835,6 +1835,16 @@ class ChatThreadController extends ChangeNotifier {
     return List<Connector>.unmodifiable(_selectedMcpConnectors.values);
   }
 
+  Future<TurnMcpConfig?> Function() mcpTurnConfigFactory({required bool supportsMcp}) {
+    // Capture the selection for this send, but mint only after its recipient is
+    // online. A queued send must not inherit a later connector selection.
+    final connectors = supportsMcp && isToolkitEnabled("mcp") ? selectedMcpConnectors : const <Connector>[];
+    return () async {
+      final servers = [for (final connector in connectors) (await connector.prepareForTurn()).toJson()];
+      return servers.isEmpty ? null : TurnMcpConfig(servers: servers);
+    };
+  }
+
   bool isMcpConnectorSelected(Connector connector) {
     return _selectedMcpConnectors.containsKey(_connectorSelectionKey(connector));
   }
@@ -2553,6 +2563,7 @@ class ChatThreadController extends ChangeNotifier {
     bool useAgentMessages = false,
     String? turnId,
     TurnMcpConfig? mcp,
+    Future<TurnMcpConfig?> Function()? prepareMcp,
     List<ClientToolkitDescription>? clientToolkits,
     AgentToolChoice? toolChoice,
     void Function(ChatMessage)? onMessageSent,
@@ -2607,6 +2618,7 @@ class ChatThreadController extends ChangeNotifier {
             );
           }
 
+          final turnMcp = useAgentMessages && messageType != "steer" && prepareMcp != null ? await prepareMcp() : mcp;
           for (final participant in participants) {
             final participantName = participant.getAttribute("name");
             final shouldStoreRemotely =
@@ -2619,7 +2631,7 @@ class ChatThreadController extends ChangeNotifier {
                 messageType: messageType,
                 useAgentMessages: useAgentMessages,
                 turnId: turnId,
-                mcp: mcp,
+                mcp: turnMcp,
                 clientToolkits: messageType == "steer" ? null : clientToolkits,
                 toolChoice: toolChoice,
                 store: shouldStoreRemotely,
@@ -5918,18 +5930,6 @@ class _ChatThreadState extends State<ChatThread> {
     );
   }
 
-  Future<TurnMcpConfig?> _buildMcpTurnConfig({required ChatThreadSnapshot state}) async {
-    if (!state.supportsMcp || !controller.isToolkitEnabled("mcp")) {
-      return null;
-    }
-
-    final servers = [for (final connector in controller.selectedMcpConnectors) connector.server.toJson()];
-    if (servers.isEmpty) {
-      return null;
-    }
-    return TurnMcpConfig(servers: servers);
-  }
-
   Widget? _buildUsageFooter(BuildContext context, AgentUsageSnapshot? usage) {
     if (!widget.showUsageFooter) {
       return null;
@@ -6157,7 +6157,7 @@ class _ChatThreadState extends State<ChatThread> {
         final messageType = state.threadStatusMode == "steerable" && state.threadTurnId != null ? "steer" : "chat";
         final normalizedAgentName = widget.agentName?.trim();
         final hasConfiguredAgent = normalizedAgentName != null && normalizedAgentName.isNotEmpty;
-        final mcp = await _buildMcpTurnConfig(state: state);
+        final prepareMcp = controller.mcpTurnConfigFactory(supportsMcp: state.supportsMcp);
         final clientToolkits = controller.clientToolkitDescriptions;
         await controller.send(
           thread: document,
@@ -6168,7 +6168,7 @@ class _ChatThreadState extends State<ChatThread> {
           storeLocally: _shouldStoreLocally(hasConfiguredAgent: hasConfiguredAgent, useAgentMessages: state.supportsAgentMessages),
           useAgentMessages: state.supportsAgentMessages,
           turnId: state.threadTurnId,
-          mcp: mcp,
+          prepareMcp: prepareMcp,
           clientToolkits: messageType == "steer" || clientToolkits.isEmpty ? null : clientToolkits,
           onMessageSent: widget.onMessageSent,
         );
