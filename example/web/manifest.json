@@ -1,11 +1,11 @@
 {
-    "name": "example",
-    "short_name": "example",
+    "name": "MeshAgent Shadcn UI Example",
+    "short_name": "Shadcn Demo",
     "start_url": ".",
     "display": "standalone",
     "background_color": "#0175C2",
     "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "description": "A MeshAgent Flutter example for browsing, uploading, and editing room files with Shadcn UI.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [
