@@ -270,6 +270,7 @@ MarkdownConfig buildChatBubbleMarkdownConfig(
 }) {
   final theme = ShadTheme.of(context);
   final mdColor = color ?? chatBubbleMarkdownColor(context);
+  TextStyle textStyle(TextStyle style) => threadTypographyTextStyle(context, style.copyWith(fontFamily: theme.textTheme.p.fontFamily));
   final usesMobileThreadTypography = threadTypography && chatBubbleMarkdownUsesMobileTypography(context);
   final resolvedBaseFontSize = baseFontSize ?? chatBubbleMarkdownBaseFontSize(context, threadTypography: threadTypography);
   final codeTextStyle = threadTypographyCodeTextStyle(
@@ -289,8 +290,7 @@ MarkdownConfig buildChatBubbleMarkdownConfig(
     backgroundColor: ThreadTypographyOverride.maybeInlineCodeBackgroundColorOf(context),
     height: codeTextStyle.height,
   );
-  final paragraphStyle = threadTypographyTextStyle(
-    context,
+  final paragraphStyle = textStyle(
     TextStyle(
       fontSize: resolvedBaseFontSize,
       color: mdColor,
@@ -304,8 +304,7 @@ MarkdownConfig buildChatBubbleMarkdownConfig(
   final resolvedLinkColor = linkColor ?? ThreadTypographyOverride.maybeLinkColorOf(context) ?? theme.linkButtonTheme.foregroundColor;
   final markdownLinkHandler = linkHandler ?? ThreadTypographyOverride.maybeMarkdownLinkHandlerOf(context);
 
-  final headingBase = threadTypographyTextStyle(
-    context,
+  final headingBase = textStyle(
     TextStyle(
       color: mdColor,
       inherit: false,
@@ -315,22 +314,22 @@ MarkdownConfig buildChatBubbleMarkdownConfig(
   );
   final h1Style = threadTypography
       ? headingBase.copyWith(fontSize: (resolvedBaseFontSize * 1.55).clamp(20.0, 30.0).toDouble(), height: 1.2, fontWeight: FontWeight.w700)
-      : threadTypographyTextStyle(context, TextStyle(fontSize: resolvedBaseFontSize * 2, color: mdColor, fontWeight: FontWeight.bold));
+      : textStyle(TextStyle(fontSize: resolvedBaseFontSize * 2, color: mdColor, fontWeight: FontWeight.bold));
   final h2Style = threadTypography
       ? headingBase.copyWith(fontSize: (resolvedBaseFontSize * 1.35).clamp(18.0, 26.0).toDouble())
-      : threadTypographyTextStyle(context, TextStyle(fontSize: resolvedBaseFontSize * 1.8, color: mdColor, inherit: false));
+      : textStyle(TextStyle(fontSize: resolvedBaseFontSize * 1.8, color: mdColor, inherit: false));
   final h3Style = threadTypography
       ? headingBase.copyWith(fontSize: (resolvedBaseFontSize * 1.2).clamp(16.0, 22.0).toDouble())
-      : threadTypographyTextStyle(context, TextStyle(fontSize: resolvedBaseFontSize * 1.6, color: mdColor, inherit: false));
+      : textStyle(TextStyle(fontSize: resolvedBaseFontSize * 1.6, color: mdColor, inherit: false));
   final h4Style = threadTypography
       ? headingBase.copyWith(fontSize: (resolvedBaseFontSize * 1.1).clamp(15.0, 20.0).toDouble())
-      : threadTypographyTextStyle(context, TextStyle(fontSize: resolvedBaseFontSize * 1.4, color: mdColor, inherit: false));
+      : textStyle(TextStyle(fontSize: resolvedBaseFontSize * 1.4, color: mdColor, inherit: false));
   final h5Style = threadTypography
       ? headingBase.copyWith(fontSize: resolvedBaseFontSize.clamp(14.0, 18.0).toDouble())
-      : threadTypographyTextStyle(context, TextStyle(fontSize: resolvedBaseFontSize * 1.2, color: mdColor, inherit: false));
+      : textStyle(TextStyle(fontSize: resolvedBaseFontSize * 1.2, color: mdColor, inherit: false));
   final h6Style = threadTypography
       ? headingBase.copyWith(fontSize: (resolvedBaseFontSize * 0.95).clamp(13.0, 16.0).toDouble(), fontWeight: FontWeight.w500)
-      : threadTypographyTextStyle(context, TextStyle(fontSize: resolvedBaseFontSize * 1.0, color: mdColor, inherit: false));
+      : textStyle(TextStyle(fontSize: resolvedBaseFontSize, color: mdColor, inherit: false));
   final resolvedH1Style = ThreadTypographyOverride.maybeMarkdownHeadingStyleOf(context, MarkdownTag.h1.name, h1Style) ?? h1Style;
   final resolvedH2Style = ThreadTypographyOverride.maybeMarkdownHeadingStyleOf(context, MarkdownTag.h2.name, h2Style) ?? h2Style;
   final resolvedH3Style = ThreadTypographyOverride.maybeMarkdownHeadingStyleOf(context, MarkdownTag.h3.name, h3Style) ?? h3Style;

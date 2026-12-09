@@ -750,7 +750,7 @@ TextStyle threadTypographyCodeTextStyle(
 
   return _plainTextStyleWithFontFamily(
     textStyle ?? TextStyle(inherit: inherit),
-    fontFamily: 'monospace',
+    fontFamily: 'packages/meshagent_flutter_shadcn/DM Mono',
     color: color,
     backgroundColor: backgroundColor,
     fontSize: fontSize,

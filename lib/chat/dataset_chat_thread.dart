@@ -556,6 +556,7 @@ class DatasetChatThread extends StatefulWidget {
     this.controller,
     this.composerKey,
     this.agentName,
+    this.agentDisplayName,
     this.emptyStateTitle,
     this.emptyStateDescription,
     this.openFile,
@@ -601,6 +602,7 @@ class DatasetChatThread extends StatefulWidget {
   final ChatThreadController? controller;
   final GlobalKey? composerKey;
   final String? agentName;
+  final String? agentDisplayName;
   final String? emptyStateTitle;
   final String? emptyStateDescription;
   final FutureOr<void> Function(String path)? openFile;
@@ -2103,22 +2105,21 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
       case agentTurnEndedType:
         changed = _terminalizePendingImageGenerationsForTurn(_payloadTurnId(payload)) || changed;
         final errorMessage = agentTurnEndedErrorMessage(payload);
-        if (errorMessage == null) {
-          break;
-        }
         changed =
             _upsertAgentRow(
-              itemId: _turnApplicationItemId(payload, 'error'),
+              itemId: _turnApplicationItemId(payload, errorMessage == null ? 'ended' : 'error'),
               turnId: _payloadTurnId(payload),
               timestamp: _timestampFromPayload(payload) ?? DateTime.now().toUtc(),
-              data: {
-                'kind': 'error',
-                'role': 'assistant',
-                'status': 'failed',
-                'text': errorMessage,
-                'message': payload,
-                'sender_name': _senderNameFromPayload(payload) ?? _agentRowSenderName(_payloadItemId(payload)),
-              },
+              data: errorMessage == null
+                  ? payload
+                  : {
+                      'kind': 'error',
+                      'role': 'assistant',
+                      'status': 'failed',
+                      'text': errorMessage,
+                      'message': payload,
+                      'sender_name': _senderNameFromPayload(payload) ?? _agentRowSenderName(_payloadItemId(payload)),
+                    },
             ) ||
             changed;
         break;
@@ -3545,8 +3546,7 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
     final renderedText = isAgentMessage
         ? widget.agentMessageTextTransformer?.call(message.text, contextAttachmentPaths) ?? message.text
         : message.text;
-    final rawAuthorName = message.authorName;
-    final authorName = rawAuthorName == null || rawAuthorName.trim().isEmpty ? null : rawAuthorName.trim();
+    final authorName = _messageAuthorName(message);
     final mine =
         !isAgentMessage &&
         ((authorName != null && localParticipantName != null && authorName == localParticipantName) ||
@@ -3648,6 +3648,10 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
     return message.role;
   }
 
+  String? _messageAuthorName(_DatasetThreadMessage message) {
+    return (message.role == 'agent' ? _stringValue(widget.agentDisplayName) : null) ?? _stringValue(message.authorName);
+  }
+
   List<Widget> _buildMessageWidgets(
     BuildContext context,
     List<_DatasetThreadMessage> messages,
@@ -3681,7 +3685,13 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
           if (feedItem.expanded) {
             messageWidgets.insert(
               0,
-              _buildExpandedDetailGroup(context, feedItem, feedImages: feedImages, contextAttachmentPaths: contextAttachmentPaths),
+              _buildExpandedDetailGroup(
+                context,
+                feedItem,
+                shouldShowParticipantHeader: _shouldShowParticipantHeaderForFeedItem(feedItems, item.$1),
+                feedImages: feedImages,
+                contextAttachmentPaths: contextAttachmentPaths,
+              ),
             );
           } else {
             messageWidgets.insert(
@@ -3691,6 +3701,7 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
                 text: feedItem.collapsedText,
                 authorName: feedItem.authorName,
                 createdAt: feedItem.createdAt,
+                shouldShowParticipantHeader: _shouldShowParticipantHeaderForFeedItem(feedItems, item.$1),
                 onTap: () {
                   setState(() {
                     _expandedDetailGroupIds.add(feedItem.id);
@@ -3724,6 +3735,7 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
         ? messages
         : messages.where(_shouldIncludeFeedMessage).toList(growable: false);
     final items = <_DatasetThreadFeedItem>[];
+    final turnTimings = _turnTimings();
     final replacedFinalAnswerTurnIds = widget.replaceGeneratedImageTurnFinalAnswer
         ? messages
               .where((message) => message.image != null && _generatedImageReadyFeedMessage(message) != null)
@@ -3759,6 +3771,8 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
         final group = _detailGroupForMessages(
           groupedMessages,
           nextMessage: _nextNonDetailMessage(visibleMessages, detailIndexes, segmentIndex + 1, segmentEnd),
+          turnTimings: turnTimings,
+          userMessage: visibleMessages[index].role == 'user' ? visibleMessages[index] : null,
         );
         if (widget.initialShowCompletedToolCalls || _expandedDetailGroupIds.contains(group.id)) {
           items.add(group.expandedCopy());
@@ -3829,6 +3843,7 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
     _DatasetThreadDetailGroupFeedItem group, {
     required List<ChatThreadFeedImage> feedImages,
     required Map<String, List<String>> contextAttachmentPaths,
+    required bool shouldShowParticipantHeader,
   }) {
     final children = <Widget>[
       ChatThreadMessageView(
@@ -3839,7 +3854,10 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
         authorName: group.authorName,
         createdAt: group.createdAt,
         showBubbleActions: false,
-        header: ChatThreadAuthorHeader(authorName: group.authorName, createdAt: group.createdAt, text: group.collapsedText),
+        shouldShowHeader: shouldShowParticipantHeader,
+        header: shouldShowParticipantHeader
+            ? ChatThreadAuthorHeader(authorName: group.authorName, createdAt: group.createdAt, text: group.collapsedText)
+            : null,
       ),
     ];
     for (final item in group.messages.indexed) {
@@ -3921,27 +3939,80 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
     return inferredFinalIndex;
   }
 
-  _DatasetThreadDetailGroupFeedItem _detailGroupForMessages(List<_DatasetThreadMessage> messages, {_DatasetThreadMessage? nextMessage}) {
+  Map<String, _DatasetTurnTiming> _turnTimings() {
+    final timings = <String, _DatasetTurnTiming>{};
+    for (final row in _agentRowsByItemId.values.followedBy(_rowsByItemId.values)) {
+      final data = _rowData(row);
+      final payload = _mapValue(data?['message']) ?? data;
+      final type = payload?['type'];
+      if (type != agentTurnStartedType && type != agentTurnEndedType) {
+        continue;
+      }
+      final turnId = _stringValue(row['turn_id']) ?? _stringValue(payload?['turn_id']);
+      final timestamp = _timestampFromPayload(payload!) ?? _recordedRowTimestamp(row);
+      if (turnId == null || timestamp == null) {
+        continue;
+      }
+      final timing = timings[turnId];
+      timings[turnId] = (
+        startedAt: type == agentTurnStartedType ? timestamp : timing?.startedAt,
+        endedAt: type == agentTurnEndedType ? timestamp : timing?.endedAt,
+      );
+    }
+    return timings;
+  }
+
+  _DatasetThreadDetailGroupFeedItem _detailGroupForMessages(
+    List<_DatasetThreadMessage> messages, {
+    required _DatasetThreadMessage? nextMessage,
+    required Map<String, _DatasetTurnTiming> turnTimings,
+    required _DatasetThreadMessage? userMessage,
+  }) {
     final first = messages.first;
     final collapsedMessage = _detailGroupCollapsedMessage(messages);
+    final representative = collapsedMessage ?? first;
     final id = ['details', first.turnId ?? '', first.id, first.createdAt.microsecondsSinceEpoch].join(':');
     return _DatasetThreadDetailGroupFeedItem(
       id: id,
       messages: List<_DatasetThreadMessage>.unmodifiable(messages),
-      collapsedText: _detailGroupCollapsedText(messages, nextMessage: nextMessage),
-      authorName: _detailGroupAuthorName(collapsedMessage ?? first),
-      createdAt: collapsedMessage?.createdAt ?? first.createdAt,
+      collapsedText: _detailGroupCollapsedText(
+        first,
+        nextMessage,
+        turnTimings: turnTimings,
+        userMessage: userMessage,
+        detailText: collapsedMessage?.text,
+      ),
+      authorName: _messageAuthorName(representative) ?? (representative.role == 'agent' ? _stringValue(widget.agentName) : null) ?? '',
+      participantKey: _datasetMessageParticipantKey(representative),
+      createdAt: representative.createdAt,
     );
   }
 
-  String _detailGroupCollapsedText(List<_DatasetThreadMessage> messages, {_DatasetThreadMessage? nextMessage}) {
-    final first = messages.first;
-    if (_detailGroupHasFinalResponse(messages, nextMessage: nextMessage)) {
-      final finalMessage = nextMessage!;
-      final end = _status.turnId != null && first.turnId == _status.turnId ? DateTime.now() : finalMessage.createdAt;
-      return 'Worked for ${_formatDetailGroupDuration(end.difference(first.createdAt))}';
+  String _detailGroupCollapsedText(
+    _DatasetThreadMessage first,
+    _DatasetThreadMessage? nextMessage, {
+    required Map<String, _DatasetTurnTiming> turnTimings,
+    required _DatasetThreadMessage? userMessage,
+    required String? detailText,
+  }) {
+    if (nextMessage != null && _datasetThreadMessageCanRenderAsFinalAnswer(nextMessage) && _messagesShareTurn(first, nextMessage)) {
+      final turnId = _stringValue(first.turnId) ?? _stringValue(nextMessage.turnId);
+      final timing = turnTimings[turnId];
+      if (turnId != null && turnId == _status.turnId && timing?.endedAt == null) {
+        return _firstNonEmptyLine(detailText ?? '') ?? 'Working';
+      }
+      final start =
+          timing?.startedAt ??
+          (userMessage != null && _messagesShareTurn(first, userMessage) && _messagesShareTurn(nextMessage, userMessage)
+              ? userMessage.createdAt
+              : null);
+      final end = timing?.endedAt ?? nextMessage.createdAt;
+      if (start == null || !end.isAfter(start)) {
+        return 'View activity';
+      }
+      return 'Worked for ${_formatDetailGroupDuration(end.difference(start))}';
     }
-    return _firstNonEmptyLine(_detailGroupCollapsedMessage(messages)?.text ?? '') ?? 'Working';
+    return _firstNonEmptyLine(detailText ?? '') ?? 'Working';
   }
 
   _DatasetThreadMessage? _detailGroupCollapsedMessage(List<_DatasetThreadMessage> messages) {
@@ -3956,24 +4027,6 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
       }
     }
     return null;
-  }
-
-  String _detailGroupAuthorName(_DatasetThreadMessage message) {
-    final authorName = message.authorName?.trim();
-    if (authorName != null && authorName.isNotEmpty) {
-      return authorName;
-    }
-    if (message.role == 'agent') {
-      final agentName = widget.agentName?.trim();
-      if (agentName != null && agentName.isNotEmpty) {
-        return agentName;
-      }
-    }
-    return '';
-  }
-
-  bool _detailGroupHasFinalResponse(List<_DatasetThreadMessage> messages, {_DatasetThreadMessage? nextMessage}) {
-    return _datasetThreadMessageIsFinalAgentMessage(nextMessage) && _messagesShareTurn(messages.first, nextMessage!);
   }
 
   bool _datasetThreadMessageIsIntrinsicDetail(_DatasetThreadMessage message) {
@@ -3997,10 +4050,6 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
     return message.text.trim().isNotEmpty || message.attachments.isNotEmpty || message.image != null;
   }
 
-  bool _datasetThreadMessageIsFinalAgentMessage(_DatasetThreadMessage? message) {
-    return message != null && _datasetThreadMessageCanRenderAsFinalAnswer(message);
-  }
-
   bool _messagesShareTurn(_DatasetThreadMessage left, _DatasetThreadMessage right) {
     if (left.turnId == null || left.turnId!.trim().isEmpty || right.turnId == null || right.turnId!.trim().isEmpty) {
       return true;
@@ -4019,7 +4068,10 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
   }
 
   String _formatDetailGroupDuration(Duration duration) {
-    final seconds = duration.inSeconds < 0 ? 0 : duration.inSeconds;
+    final seconds = duration.inSeconds;
+    if (seconds == 0) {
+      return '<1s';
+    }
     if (seconds < 60) {
       return '${seconds}s';
     }
@@ -4034,32 +4086,27 @@ class _DatasetChatThreadState extends State<DatasetChatThread> {
   }
 
   bool _shouldShowParticipantHeaderForFeedItem(List<_DatasetThreadFeedItem> items, int index) {
-    final item = items[index];
-    if (item is! _DatasetThreadMessageFeedItem) {
+    final key = _feedItemParticipantKey(items[index]);
+    if (key == null) {
       return false;
     }
-    final message = item.message;
-    if (message.kind != 'message') {
-      return false;
-    }
-    final authorName = message.authorName?.trim();
-    if (message.role == 'agent' && (authorName == null || authorName.isEmpty)) {
-      return false;
-    }
-    if (index == 0) {
-      return true;
-    }
-    for (final previous in items.take(index).toList().reversed) {
-      if (previous is! _DatasetThreadMessageFeedItem) {
-        return true;
+    for (var previous = index - 1; previous >= 0; previous -= 1) {
+      final previousKey = _feedItemParticipantKey(items[previous]);
+      if (previousKey != null) {
+        return key != previousKey;
       }
-      final previousKey = _datasetMessageParticipantKey(previous.message);
-      if (previousKey == null) {
-        continue;
-      }
-      return previousKey != _datasetMessageParticipantKey(message);
     }
     return true;
+  }
+
+  String? _feedItemParticipantKey(_DatasetThreadFeedItem item) {
+    return switch (item) {
+      _DatasetThreadDetailGroupFeedItem() => item.participantKey,
+      _DatasetThreadMessageFeedItem(:final message)
+          when message.kind == 'message' && (message.role != 'agent' || _messageAuthorName(message) != null) =>
+        _datasetMessageParticipantKey(message),
+      _DatasetThreadMessageFeedItem() => null,
+    };
   }
 
   double _datasetThreadMessageSpacing(_DatasetThreadMessage previous, _DatasetThreadMessage next) {
@@ -4634,12 +4681,15 @@ class _DatasetThreadMessageFeedItem extends _DatasetThreadFeedItem {
   final _DatasetThreadMessage message;
 }
 
+typedef _DatasetTurnTiming = ({DateTime? startedAt, DateTime? endedAt});
+
 class _DatasetThreadDetailGroupFeedItem extends _DatasetThreadFeedItem {
   const _DatasetThreadDetailGroupFeedItem({
     required this.id,
     required this.messages,
     required this.collapsedText,
     required this.authorName,
+    required this.participantKey,
     required this.createdAt,
     this.expanded = false,
   });
@@ -4648,6 +4698,7 @@ class _DatasetThreadDetailGroupFeedItem extends _DatasetThreadFeedItem {
   final List<_DatasetThreadMessage> messages;
   final String collapsedText;
   final String authorName;
+  final String? participantKey;
   final DateTime createdAt;
   final bool expanded;
 
@@ -4657,6 +4708,7 @@ class _DatasetThreadDetailGroupFeedItem extends _DatasetThreadFeedItem {
       messages: messages,
       collapsedText: collapsedText,
       authorName: authorName,
+      participantKey: participantKey,
       createdAt: createdAt,
       expanded: true,
     );
@@ -4676,11 +4728,19 @@ class _DatasetThreadLoadingRow extends StatelessWidget {
 }
 
 class _DatasetDetailLine extends StatelessWidget {
-  const _DatasetDetailLine({super.key, required this.text, required this.authorName, required this.createdAt, required this.onTap});
+  const _DatasetDetailLine({
+    super.key,
+    required this.text,
+    required this.authorName,
+    required this.createdAt,
+    required this.shouldShowParticipantHeader,
+    required this.onTap,
+  });
 
   final String text;
   final String authorName;
   final DateTime createdAt;
+  final bool shouldShowParticipantHeader;
   final VoidCallback onTap;
 
   @override
@@ -4704,7 +4764,10 @@ class _DatasetDetailLine extends StatelessWidget {
           showBubbleActions: false,
           onTap: onTap,
           useDefaultBubbleBorder: false,
-          header: ChatThreadAuthorHeader(authorName: authorName, createdAt: createdAt, text: displayText),
+          shouldShowHeader: shouldShowParticipantHeader,
+          header: shouldShowParticipantHeader
+              ? ChatThreadAuthorHeader(authorName: authorName, createdAt: createdAt, text: displayText)
+              : null,
         ),
       ),
     );
@@ -6848,7 +6911,9 @@ double? _doubleValue(Object? value) {
   return null;
 }
 
-DateTime _rowTimestamp(Map<String, Object?> row) {
+DateTime _rowTimestamp(Map<String, Object?> row) => _recordedRowTimestamp(row) ?? DateTime.now();
+
+DateTime? _recordedRowTimestamp(Map<String, Object?> row) {
   final rowTimestamp = _timestampFromObject(row['timestamp']);
   if (rowTimestamp != null) {
     return rowTimestamp;
@@ -6865,7 +6930,7 @@ DateTime _rowTimestamp(Map<String, Object?> row) {
       return timestamp;
     }
   }
-  return DateTime.now();
+  return null;
 }
 
 DateTime _dateTimeFromEpochValue(int value) {

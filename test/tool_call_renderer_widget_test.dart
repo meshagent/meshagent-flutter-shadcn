@@ -44,6 +44,66 @@ class _TestToolCallRenderer implements ChatToolCallRenderer {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  testWidgets('assistant activity uses the turn duration and shares one author header with the reply', (tester) async {
+    const threadId = 'thread-assistant-activity';
+    const turnId = 'turn-1';
+    final chatClient = _FakeManagedAgentChatClient();
+    addTearDown(chatClient.stop);
+
+    await tester.pumpWidget(
+      ShadApp(
+        home: DatasetChatThread(chatClient: chatClient, path: threadId, agentName: 'meshagent-docs', agentDisplayName: 'meshagent'),
+      ),
+    );
+    await tester.pump();
+    final openThread = chatClient.sentMessages.whereType<agent_sessions.OpenThread>().single;
+    chatClient.emit(agent_sessions.ThreadLoaded(threadId: threadId, sourceMessageId: openThread.messageId));
+    await tester.pump();
+
+    final events = <agent_sessions.AgentMessage>[
+      agent_sessions.TurnStarted(threadId: threadId, turnId: turnId, sourceMessageId: 'prompt-1'),
+      agent_sessions.AgentReasoningContentDelta(
+        threadId: threadId,
+        turnId: turnId,
+        itemId: 'reasoning-1',
+        senderName: 'meshagent-docs',
+        text: 'Checking the docs',
+      ),
+      agent_sessions.AgentTextContentDelta(
+        threadId: threadId,
+        turnId: turnId,
+        itemId: 'answer-1',
+        senderName: 'meshagent-docs',
+        phase: 'final_answer',
+        text: 'Open Terminal.',
+      ),
+      agent_sessions.TurnEnded(threadId: threadId, turnId: turnId),
+    ];
+    final startedAt = DateTime.utc(2026, 12, 8);
+    for (final (index, event) in events.indexed) {
+      chatClient.emit(
+        agent_sessions.AgentMessage.fromJson({
+          ...event.toJson(),
+          'created_at': startedAt.add(Duration(seconds: [0, 10, 10, 11][index])).toIso8601String(),
+        }),
+      );
+    }
+    await tester.pump();
+
+    expect(find.text('Worked for 11s'), findsOneWidget);
+    expect(find.text('meshagent'), findsOneWidget);
+    expect(find.text('meshagent-docs'), findsNothing);
+    expect(find.text('Open Terminal.'), findsOneWidget);
+
+    await tester.tap(find.text('Worked for 11s'));
+    await tester.pump();
+    expect(find.text('Checking the docs'), findsOneWidget);
+    expect(find.text('meshagent'), findsOneWidget);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump(const Duration(seconds: 2));
+  });
+
   testWidgets('managed agent tool calls remain collapsed by default', (tester) async {
     final chatClient = _FakeManagedAgentChatClient();
     addTearDown(chatClient.stop);
