@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'dart:math';
+
+import 'package:flutter/foundation.dart';
 
 import 'package:flutter/material.dart';
 import 'package:meshagent/meshagent.dart';
@@ -6,6 +9,8 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import 'email_address.dart';
 import 'multi_select_autocomplete.dart';
+
+part 'subject_search.dart';
 
 class SelectUsersController extends MultiSelectController {
   SelectUsersController({super.initialValue});
@@ -167,7 +172,7 @@ class SelectSubjectsController extends MultiSelectController {
   });
 
   final Map<String, AccessSubject> subjectsByKey;
-  final bool allowNewUserEmail;
+  bool allowNewUserEmail;
   final Future<AccessSubject?> Function(String email)? resolveSubject;
   final bool Function(AccessSubject subject)? isAllowedSubject;
 
@@ -209,7 +214,30 @@ class SelectSubjects extends StatefulWidget {
     this.maxSelected,
     this.placeholder,
     this.includeAllProjectServiceAccounts = false,
-  });
+    this.unfocusOnSelection = false,
+  }) : _projectUsersOnly = false;
+
+  /// Use project membership, not a global account lookup, to identify new invites.
+  const SelectSubjects.users({
+    super.key,
+    required this.client,
+    required this.projectId,
+    required this.onChanged,
+    this.controller,
+    this.textController,
+    this.autofocus = false,
+    this.focusNode,
+    this.initialValue = const [],
+    this.allowNewUserEmail = false,
+    this.maxSelected,
+    this.placeholder,
+    this.unfocusOnSelection = false,
+  }) : allowedTypes = const {SelectSubjectType.user},
+       includeAllProjectServiceAccounts = false,
+       _projectUsersOnly = true;
+
+  final bool _projectUsersOnly;
+  final bool unfocusOnSelection;
 
   final Meshagent client;
   final String projectId;
@@ -228,7 +256,7 @@ class SelectSubjects extends StatefulWidget {
   final bool includeAllProjectServiceAccounts;
 
   @override
-  State<SelectSubjects> createState() => _SelectSubjectsState();
+  SelectSubjectsState createState() => SelectSubjectsState();
 }
 
 class _SubjectOption {
@@ -241,39 +269,68 @@ class _SubjectOption {
   final IconData icon;
 }
 
-class _SelectSubjectsState extends State<SelectSubjects> {
+class SelectSubjectsState extends State<SelectSubjects> {
   late final textController = widget.textController ?? TextEditingController();
   late final focusNode = widget.focusNode ?? FocusNode();
-  late final SelectSubjectsController controller;
-
+  late SelectSubjectsController controller;
+  late _SubjectSearch _search;
   final optionsByKey = <String, _SubjectOption>{};
-  final subjectsByKey = <String, AccessSubject>{};
+  Map<String, AccessSubject> get subjectsByKey => controller.subjectsByKey;
+  List<AccessSubject> get selected => controller.value.map(_subjectForKey).toList();
 
-  bool updatingText = false;
+  bool get _canInvite => widget.allowNewUserEmail && widget.allowedTypes.contains(SelectSubjectType.user);
+  String? _error;
+  String? _lastText;
+  Future<bool>? _pending;
+  int? _pendingRevision;
+  int _revision = 0;
 
   @override
   void initState() {
     super.initState();
+    _initialize();
+    textController.addListener(_onTextChanged);
+    focusNode.addListener(_onFocusChange);
+  }
+
+  void _initialize() {
+    _search = _SubjectSearch(
+      widget.client,
+      widget.projectId,
+      allServiceAccounts: widget.includeAllProjectServiceAccounts,
+      projectUsersOnly: widget._projectUsersOnly,
+    );
     controller =
         widget.controller ??
         SelectSubjectsController(
-          subjectsByKey: subjectsByKey,
-          allowNewUserEmail: widget.allowNewUserEmail && widget.allowedTypes.contains(SelectSubjectType.user),
-          resolveSubject: (email) async {
-            try {
-              return await widget.client.resolveSubject(widget.projectId, email);
-            } on NotFoundException {
-              return null;
-            }
-          },
+          subjectsByKey: {},
+          allowNewUserEmail: _canInvite,
+          resolveSubject: _search.resolve,
           isAllowedSubject: _isAllowedResolvedSubject,
           initialValue: widget.initialValue.map(_subjectKey).toList(),
         );
     for (final subject in widget.initialValue) {
       _cacheOption(_optionFromSubject(subject));
     }
-    textController.addListener(_onTextChanged);
-    focusNode.addListener(_onFocusChange);
+  }
+
+  @override
+  void didUpdateWidget(SelectSubjects oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.controller == null) controller.allowNewUserEmail = _canInvite;
+    if (oldWidget.projectId != widget.projectId ||
+        oldWidget.client != widget.client ||
+        !setEquals(oldWidget.allowedTypes, widget.allowedTypes) ||
+        oldWidget.includeAllProjectServiceAccounts != widget.includeAllProjectServiceAccounts ||
+        oldWidget._projectUsersOnly != widget._projectUsersOnly ||
+        oldWidget.controller != widget.controller) {
+      ++_revision;
+      _pending = null;
+      _error = null;
+      if (oldWidget.controller == null) controller.dispose();
+      optionsByKey.clear();
+      _initialize();
+    }
   }
 
   @override
@@ -302,12 +359,14 @@ class _SelectSubjectsState extends State<SelectSubjects> {
     return '${subject.type}:${subject.id}';
   }
 
+  String _fullName(AccessSubject subject) =>
+      [subject.firstName, subject.lastName].whereType<String>().map((s) => s.trim()).where((part) => part.isNotEmpty).join(' ');
+
   String _subjectLabel(AccessSubject subject) {
     final email = subject.email;
     final name = subject.name;
-    final firstName = subject.firstName;
-    final lastName = subject.lastName;
-    final fullName = [firstName, lastName].whereType<String>().where((part) => part.trim().isNotEmpty).join(' ');
+    final fullName = _fullName(subject);
+    if (fullName.isNotEmpty && (email == null || email.isEmpty)) return fullName;
     if (email != null && email.isNotEmpty && fullName.isNotEmpty) {
       return '$fullName <$email>';
     }
@@ -373,7 +432,7 @@ class _SelectSubjectsState extends State<SelectSubjects> {
         key: _subjectKey(subject),
         subject: subject,
         label: _subjectLabel(subject),
-        kindLabel: 'User',
+        kindLabel: subject.id.isEmpty ? 'Invite' : 'User',
         icon: LucideIcons.user,
       ),
     };
@@ -397,163 +456,179 @@ class _SelectSubjectsState extends State<SelectSubjects> {
   }
 
   void _onTextChanged() {
-    if (updatingText || !widget.allowNewUserEmail || !widget.allowedTypes.contains(SelectSubjectType.user)) {
-      return;
-    }
     final text = textController.text;
-    if (text.isEmpty) {
-      return;
+    if (_lastText == text) return;
+    final pasted = text.length - (_lastText?.length ?? 0) > 1;
+    _lastText = text;
+    ++_revision;
+    if (_error != null) setState(() => _error = null);
+    if (!widget.allowedTypes.contains(SelectSubjectType.user) || !text.contains('@') || !textController.value.composing.isCollapsed) return;
+    final ended = text.endsWith(' ') || text.endsWith(',') || text.endsWith(';') || text.endsWith('\n');
+    if (ended || (pasted && (text.contains(',') || text.contains(';')))) {
+      final emails = _addresses(text);
+      if (emails.isNotEmpty) _commit(emails);
     }
-    final list = parseEmailList(text);
-    if (list.isEmpty) {
-      return;
-    }
-    if (list.length == 1 && !(text.endsWith(' ') || text.endsWith(','))) {
-      return;
-    }
-    for (final item in list) {
-      final email = item.sanitizedAddress.trim();
-      if (SelectUsersController.emailRegex.hasMatch(email)) {
-        controller.add(email);
-      }
-    }
-    updatingText = true;
-    textController.clear();
-    updatingText = false;
+  }
+
+  List<String> _addresses(String text) {
+    final emails = parseEmailList(text).map((item) => item.sanitizedAddress.trim()).toList();
+    return emails.every(SelectUsersController.emailRegex.hasMatch) ? emails : const [];
   }
 
   void _onFocusChange() {
-    if (focusNode.hasFocus || !widget.allowNewUserEmail || !widget.allowedTypes.contains(SelectSubjectType.user)) {
-      return;
-    }
-    final text = textController.text.trim();
-    if (SelectUsersController.emailRegex.hasMatch(text)) {
-      controller.add(text);
-      textController.clear();
-    }
-  }
-
-  AccessSubject _subjectForKey(String key) {
-    final subject = subjectsByKey[key];
-    if (subject != null) {
-      return subject;
-    }
-    return AccessSubject(type: 'user', id: '', email: key);
-  }
-
-  Future<List<String>> _search(String query) async {
-    final lower = query.toLowerCase();
-    final options = <_SubjectOption>[];
-    AccessSubject? resolvedEmailSubject;
-
-    if (widget.allowedTypes.contains(SelectSubjectType.everyone)) {
-      options.add(_optionFromSubject(const AccessSubject(type: 'everyone', id: 'all')));
-    }
-
-    if (widget.allowedTypes.contains(SelectSubjectType.projectUsers)) {
-      options.add(_optionFromSubject(AccessSubject(type: 'userset', id: widget.projectId, objectType: 'project', relation: 'member')));
-    }
-    if (widget.allowedTypes.contains(SelectSubjectType.projectDevelopers)) {
-      options.add(_optionFromSubject(AccessSubject(type: 'userset', id: widget.projectId, objectType: 'project', relation: 'developer')));
-    }
-    if (widget.allowedTypes.contains(SelectSubjectType.projectServiceAccounts)) {
-      options.add(
-        _optionFromSubject(AccessSubject(type: 'userset', id: widget.projectId, objectType: 'project', relation: 'service_account')),
-      );
-    }
-    final futures = <Future<void>>[];
-    if (widget.allowedTypes.contains(SelectSubjectType.user)) {
-      futures.add(() async {
-        final users = await widget.client.getUsersInProject(widget.projectId, pageSize: 100, filter: query, includeRoles: false);
-        options.addAll(
-          users.map(
-            (user) => _optionFromSubject(
-              AccessSubject(type: 'user', id: user.id, email: user.email, firstName: user.firstName, lastName: user.lastName),
-            ),
-          ),
-        );
-      }());
-    }
-    if (widget.allowedTypes.contains(SelectSubjectType.agent)) {
-      futures.add(() async {
-        final agents = await widget.client.listAgents(projectId: widget.projectId, pageSize: 100, filter: query);
-        options.addAll(agents.map((agent) => _optionFromSubject(AccessSubject(type: 'agent', id: agent.id, name: agent.name))));
-      }());
-    }
-    if (widget.allowedTypes.contains(SelectSubjectType.group)) {
-      futures.add(() async {
-        final groups = await widget.client.listGroups(projectId: widget.projectId, pageSize: 100, filter: query);
-        options.addAll(
-          groups.map(
-            (group) =>
-                _optionFromSubject(AccessSubject(type: 'group', id: group.id, name: group.displayName ?? group.name, email: group.email)),
-          ),
-        );
-      }());
-    }
-    if (widget.allowedTypes.contains(SelectSubjectType.serviceAccount)) {
-      futures.add(() async {
-        String? continuationToken;
-        do {
-          final page = await widget.client.listServiceAccountsPage(
-            widget.projectId,
-            pageSize: 100,
-            continuationToken: continuationToken,
-            filter: query,
-            view: widget.includeAllProjectServiceAccounts ? 'all' : null,
-          );
-          options.addAll(
-            page.serviceAccounts.map(
-              (serviceAccount) => _optionFromSubject(
-                AccessSubject(
-                  type: 'service_account',
-                  id: serviceAccount.id,
-                  name: serviceAccount.displayName ?? serviceAccount.name,
-                  email: serviceAccount.email,
-                ),
-              ),
-            ),
-          );
-          continuationToken = page.continuationToken;
-        } while (widget.includeAllProjectServiceAccounts && continuationToken != null);
-      }());
-    }
-
-    if (SelectUsersController.emailRegex.hasMatch(query)) {
-      futures.add(() async {
-        try {
-          final subject = await widget.client.resolveSubject(widget.projectId, query);
-          resolvedEmailSubject = subject;
-          if (_isAllowedResolvedSubject(subject)) {
-            options.add(_optionFromSubject(subject));
-          }
-        } on NotFoundException {
-          // Unresolved typed subjects should simply not appear in the search result.
-        }
-      }());
-    }
-
-    await Future.wait(futures);
-
-    if (widget.allowNewUserEmail &&
+    if (!focusNode.hasFocus &&
         widget.allowedTypes.contains(SelectSubjectType.user) &&
-        resolvedEmailSubject == null &&
-        !options.any((option) => option.subject.email?.toLowerCase() == lower) &&
-        SelectUsersController.emailRegex.hasMatch(query)) {
-      options.add(_optionFromSubject(AccessSubject(type: 'user', id: '', email: query)));
+        SelectUsersController.emailRegex.hasMatch(textController.text.trim())) {
+      commitPending();
     }
+  }
 
-    final filtered = options.where(
-      (option) => query.isEmpty || option.label.toLowerCase().contains(lower) || option.kindLabel.toLowerCase().contains(lower),
-    );
-    final keys = <String>[];
-    for (final option in filtered) {
-      _cacheOption(option);
-      if (!keys.contains(option.key)) {
-        keys.add(option.key);
+  /// Save buttons can be pressed while an email is being resolved on blur.
+  Future<bool> commitPending() async {
+    final text = textController.text.trim();
+    if (text.isEmpty) return true;
+    if (_pending != null && _pendingRevision == _revision) return _pending!;
+    final emails = _addresses(text);
+    if (emails.isEmpty) {
+      setState(() => _error = 'Choose a result or enter a complete email address.');
+      return false;
+    }
+    return _commit(emails);
+  }
+
+  Future<bool> _commit(List<String> items) {
+    if (_pending != null && _pendingRevision == _revision) return _pending!;
+    final revision = _revision;
+    _pendingRevision = revision;
+    return _pending = _addItems(items, revision).whenComplete(() {
+      if (_pendingRevision == revision) _pending = null;
+    });
+  }
+
+  Future<bool> _addItems(List<String> items, int revision) async {
+    final limit = widget.maxSelected;
+    if (limit != null && items.length > limit) {
+      setState(() => _error = 'Choose up to $limit at a time.');
+      return false;
+    }
+    try {
+      // Pasted addresses are validated in bounded batches before changing the selection.
+      for (var start = 0; start < items.length; start += 4) {
+        final allowed = await Future.wait(items.skip(start).take(4).map((item) async => controller.canAddItem(item)));
+        if (!mounted || revision != _revision) return false;
+        if (allowed.contains(false)) {
+          setState(() => _error = 'Choose a matching result.');
+          return false;
+        }
+      }
+    } on Exception {
+      if (mounted && revision == _revision) setState(() => _error = 'Couldn’t verify the email address. Try again.');
+      return false;
+    }
+    // A chip could have been removed while waiting for verification.
+    final keys = controller.value.toSet();
+    final emails = selected.map((s) => s.email?.toLowerCase()).whereType<String>().toSet();
+    for (final item in items) {
+      final subject = _subjectForKey(item);
+      final email = subject.email?.toLowerCase();
+      if (email != null && email.isNotEmpty && !emails.add(email)) continue;
+      _cacheOption(_optionFromSubject(subject));
+      keys.add(_subjectKey(subject));
+    }
+    controller.value = keys.skip(limit == null ? 0 : max(0, keys.length - limit)).toList();
+    if (mounted) textController.clear();
+    return true;
+  }
+
+  AccessSubject _subjectForKey(String key) => subjectsByKey[key] ?? AccessSubject(type: 'user', email: key);
+
+  static const _remoteTypes = [SelectSubjectType.user, SelectSubjectType.group, SelectSubjectType.agent, SelectSubjectType.serviceAccount];
+
+  Iterable<AccessSubject> _candidates(String query) sync* {
+    for (final type in _remoteTypes) {
+      if (widget.allowedTypes.contains(type)) yield* _search.cached(type, query);
+    }
+    if (widget.allowedTypes.contains(SelectSubjectType.everyone)) {
+      yield const AccessSubject(type: 'everyone', id: 'all');
+    }
+    for (final entry in const {
+      SelectSubjectType.projectUsers: 'member',
+      SelectSubjectType.projectDevelopers: 'developer',
+      SelectSubjectType.projectServiceAccounts: 'service_account',
+    }.entries) {
+      if (widget.allowedTypes.contains(entry.key)) {
+        yield AccessSubject(type: 'userset', id: widget.projectId, objectType: 'project', relation: entry.value);
       }
     }
-    return keys;
+  }
+
+  List<String> _matches(String query, {AccessSubject? exact}) {
+    final lower = query.toLowerCase();
+    final terms = lower.split(RegExp(r'\s+'));
+    final matches = <String, _SubjectOption>{};
+    for (final subject in _candidates(lower)) {
+      final option = _optionFromSubject(subject);
+      final email = subject.email?.toLowerCase() ?? '';
+      final name = subject.type == 'user'
+          ? "${subject.firstName ?? ''} ${subject.lastName ?? ''}".toLowerCase()
+          : option.label.toLowerCase();
+      if (query.isEmpty ||
+          email.contains(lower) ||
+          terms.every(name.contains) ||
+          (subject.type != 'user' && option.kindLabel.toLowerCase().contains(lower))) {
+        matches[option.key] = option;
+      }
+    }
+    if (exact != null &&
+        _isAllowedResolvedSubject(exact) &&
+        (exact.id.isNotEmpty || !matches.values.any((option) => option.subject.email?.toLowerCase() == lower))) {
+      matches[_subjectKey(exact)] = _optionFromSubject(exact);
+    }
+    final exactKeys = <String>[];
+    final prefix = <String>[];
+    final rest = <String>[];
+    for (final option in matches.values) {
+      _cacheOption(option);
+      final email = option.subject.email?.toLowerCase();
+      if (lower.isNotEmpty && email == lower) {
+        exactKeys.add(option.key);
+      } else if (lower.isNotEmpty &&
+          [
+            email,
+            option.subject.firstName,
+            option.subject.lastName,
+            option.subject.name,
+          ].whereType<String>().any((s) => s.toLowerCase().startsWith(lower))) {
+        prefix.add(option.key);
+      } else {
+        rest.add(option.key);
+      }
+    }
+    return [...exactKeys, ...prefix, ...rest];
+  }
+
+  Future<List<String>> _lookup(String query, ValueChanged<List<String>> publish) async {
+    final directory = _search;
+    final lower = query.toLowerCase();
+    AccessSubject? exact;
+    List<String> results() => mounted && directory == _search ? _matches(query, exact: exact) : const [];
+    Future<void> source(SelectSubjectType type) async {
+      await directory.load(type, lower, () => publish(results()));
+      publish(results());
+    }
+
+    Future<void> resolve() async {
+      final subject = await directory.resolve(query);
+      exact = subject ?? (_canInvite ? AccessSubject(type: 'user', email: query) : null);
+      publish(results());
+    }
+
+    await Future.wait([
+      for (final type in _remoteTypes)
+        if (widget.allowedTypes.contains(type) && directory.needsSearch(type, lower)) source(type),
+      if (SelectUsersController.emailRegex.hasMatch(query)) resolve(),
+    ]);
+    return results();
   }
 
   Widget _optionBuilder(BuildContext context, String key) {
@@ -562,16 +637,28 @@ class _SelectSubjectsState extends State<SelectSubjects> {
       return Text(key, overflow: TextOverflow.ellipsis);
     }
     final theme = ShadTheme.of(context);
-    final textStyle = theme.textTheme.p.copyWith(color: theme.colorScheme.popoverForeground);
+    final textStyle = theme.textTheme.p.copyWith(color: theme.colorScheme.popoverForeground, height: 1.25);
+    final detailStyle = theme.textTheme.muted.copyWith(fontSize: 12, height: 1.25, color: theme.colorScheme.mutedForeground);
+    final name = _fullName(option.subject);
+    final email = option.subject.email;
     return Row(
       children: [
         Icon(option.icon, size: 16, color: theme.colorScheme.popoverForeground),
         const SizedBox(width: 8),
         Expanded(
-          child: Text(option.label, style: textStyle, overflow: TextOverflow.ellipsis),
+          child: name.isNotEmpty && email != null && email.isNotEmpty
+              ? Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(name, style: textStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                    Text(email, style: detailStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  ],
+                )
+              : Text(option.label, style: textStyle, maxLines: 1, overflow: TextOverflow.ellipsis),
         ),
         const SizedBox(width: 8),
-        Text(option.kindLabel, style: theme.textTheme.muted.copyWith(fontSize: 12, color: theme.colorScheme.mutedForeground)),
+        if (!widget._projectUsersOnly || option.subject.id.isEmpty) Text(option.kindLabel, style: detailStyle),
       ],
     );
   }
@@ -584,18 +671,44 @@ class _SelectSubjectsState extends State<SelectSubjects> {
   }
 
   @override
-  Widget build(BuildContext context) => MultiSelectAutocomplete(
-    controller: controller,
-    textController: textController,
-    autofocus: widget.autofocus,
-    focusNode: focusNode,
-    onChanged: (keys) => widget.onChanged(keys.map(_subjectForKey).toList()),
-    initialValue: widget.initialValue.map(_subjectKey).toList(),
-    placeholder: widget.placeholder ?? const Text('Search users, agents, groups, or service accounts'),
-    minimumSearchLength: 0,
-    maxSelected: widget.maxSelected,
-    search: _search,
-    optionBuilder: _optionBuilder,
-    selectedItemBuilder: _selectedItemBuilder,
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      MultiSelectAutocomplete(
+        key: ObjectKey(_search),
+        controller: controller,
+        textController: textController,
+        autofocus: widget.autofocus,
+        focusNode: focusNode,
+        onChanged: (keys) => widget.onChanged(keys.map(_subjectForKey).toList()),
+        placeholder:
+            widget.placeholder ??
+            (widget._projectUsersOnly
+                ? const Text('Search by name or email')
+                : const Text('Search users, agents, groups, or service accounts')),
+        minimumSearchLength: 0,
+        maxSelected: widget.maxSelected,
+        itemHeight: MediaQuery.textScalerOf(context).scale(36) + 16,
+        debounceDuration: const Duration(milliseconds: 120),
+        cachedSearch: _matches,
+        progressiveSearch: _lookup,
+        onAdd: (item) => _commit([item]),
+        preferTypedValue: SelectUsersController.emailRegex.hasMatch,
+        // A partial name can match "All project users" before any users arrive.
+        // Require a tap or arrow-key selection for a broad grant in a people search.
+        autoHighlight: (item) =>
+            !widget.allowedTypes.contains(SelectSubjectType.user) ||
+            (subjectsByKey[item]?.type != 'userset' && subjectsByKey[item]?.type != 'everyone'),
+        unfocusOnSelection: widget.unfocusOnSelection,
+        optionBuilder: _optionBuilder,
+        selectedItemBuilder: _selectedItemBuilder,
+      ),
+      if (_error case final error?)
+        Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: Text(error, style: TextStyle(color: ShadTheme.of(context).colorScheme.destructive)),
+        ),
+    ],
   );
 }

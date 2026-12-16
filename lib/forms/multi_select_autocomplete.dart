@@ -7,6 +7,7 @@ import 'package:flutter/services.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 typedef AsyncSearch = Future<List<String>> Function(String query);
+typedef ProgressiveSearch = Future<List<String>> Function(String query, ValueChanged<List<String>> publish);
 typedef MultiSelectItemBuilder = Widget Function(BuildContext context, String item);
 
 bool _usesSystemAdaptiveTextSelectionToolbar() {
@@ -34,10 +35,18 @@ TapRegionCallback _adaptiveInputOnTapOutside() {
 class MultiSelectController extends ValueNotifier<List<String>> {
   MultiSelectController({List<String> initialValue = const []}) : super(initialValue);
 
+  bool _disposed = false;
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
+  }
+
   FutureOr<bool> add(String item) async {
     final canAdd = await canAddItem(item);
 
-    if (canAdd) {
+    if (canAdd && !_disposed && !value.contains(item)) {
       value = [...value, item];
       return true;
     }
@@ -65,7 +74,9 @@ class MultiSelectController extends ValueNotifier<List<String>> {
 class MultiSelectAutocomplete extends StatefulWidget {
   const MultiSelectAutocomplete({
     super.key,
-    required this.search,
+    AsyncSearch? search,
+    this.progressiveSearch,
+    this.cachedSearch,
     this.onChanged,
     this.style,
     this.constraints,
@@ -82,9 +93,29 @@ class MultiSelectAutocomplete extends StatefulWidget {
     this.maxSelected,
     this.optionBuilder,
     this.selectedItemBuilder,
-  });
+    this.unfocusOnSelection = false,
+    this.onAdd,
+    this.preferTypedValue,
+    this.autoHighlight,
+    this.itemHeight = 40,
+  }) : assert((search == null) != (progressiveSearch == null)),
+       _search = search;
 
-  final AsyncSearch search;
+  final AsyncSearch? _search;
+
+  /// May publish partial results while slower lookups are still in flight.
+  final ProgressiveSearch? progressiveSearch;
+
+  /// Synchronous matches to display immediately, before debouncing remote work.
+  final List<String> Function(String query)? cachedSearch;
+  final bool unfocusOnSelection;
+  final Future<bool> Function(String item)? onAdd;
+  final bool Function(String query)? preferTypedValue;
+  final bool Function(String item)? autoHighlight;
+  final double itemHeight;
+
+  Future<List<String>> search(String query, {ValueChanged<List<String>>? publish}) =>
+      _search?.call(query) ?? progressiveSearch!(query, publish ?? (_) {});
   final ValueChanged<List<String>>? onChanged;
   final TextStyle? style;
   final BoxConstraints? constraints;
@@ -106,6 +137,8 @@ class MultiSelectAutocomplete extends StatefulWidget {
   State createState() => _MultiSelectAutocompleteState();
 }
 
+enum _SearchStatus { loading, ready, failed }
+
 class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
   final editableTextKey = GlobalKey<EditableTextState>();
   final tapRegionGroupId = Object();
@@ -118,7 +151,11 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
   late final focusNode = widget.focusNode ?? FocusNode();
 
   Timer? debounceTimer;
-  TextSelection? lastSelection;
+  final overlay = OverlayPortalController();
+  final scrollController = ScrollController();
+  final status = ValueNotifier<_SearchStatus>(_SearchStatus.ready);
+  String? lastQuery;
+  bool _navigated = false;
   bool _isOffstageMeasurement = false;
   int seq = 0;
 
@@ -153,55 +190,55 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
   };
 
   late final actions = <Type, Action<Intent>>{
-    ClosePopoverIntent: ClosePopoverAction(popoverController),
+    ClosePopoverIntent: CallbackAction<ClosePopoverIntent>(
+      onInvoke: (_) {
+        closeMenu();
+        return null;
+      },
+    ),
     DeleteLastItemIntent: DeleteLastItemAction(() => textController.text.isEmpty && controller.value.isNotEmpty, removeLastIfInputEmpty),
-    SubmitTextIntent: SubmitTextAction(() {
-      if (popoverController.isOpen && dropdownMenuItems.value.isNotEmpty) {
-        final selectedIndex = selectedOption.value;
-        final items = dropdownMenuItems.value;
-
-        if (selectedIndex < 0 || selectedIndex >= items.length) {
-          add(textController.text);
-        } else {
-          add(items[selectedIndex]);
-        }
-      } else {
-        add(textController.text);
-      }
-
-      popoverController.hide();
-    }),
+    SubmitTextIntent: SubmitTextAction(submit),
     MoveDownIntent: MoveDownAction(selectedOption, dropdownMenuItems),
     MoveUpIntent: MoveUpAction(selectedOption, dropdownMenuItems),
     MoveToFirstIntent: MoveToFirstAction(selectedOption, dropdownMenuItems),
     MoveToLastIntent: MoveToLastAction(selectedOption, dropdownMenuItems),
   };
 
-  bool containsSelected(String value) {
-    final lcValue = value.toLowerCase();
-    final selected = controller.value;
-
-    return selected.any((e) => e.toLowerCase() == lcValue);
+  void submit() {
+    if (!_navigated && widget.preferTypedValue?.call(textController.text.trim()) == true) {
+      add(textController.text);
+      return;
+    }
+    final items = dropdownMenuItems.value;
+    final index = selectedOption.value;
+    if (popoverController.isOpen &&
+        index >= 0 &&
+        index < items.length &&
+        (textController.text.trim().isNotEmpty || _navigated || (status.value == _SearchStatus.ready && items.length == 1))) {
+      add(items[index]);
+    } else if (widget.preferTypedValue == null) {
+      add(textController.text);
+    }
   }
 
   Future<void> add(String value) async {
     final trimmed = value.trim();
-    if (trimmed.isEmpty) {
-      return;
-    }
-
-    final added = await controller.add(trimmed);
-    if (!added || !mounted) {
-      return;
-    }
+    if (trimmed.isEmpty) return;
+    final originalText = textController.text;
+    closeMenu();
+    final added = await (widget.onAdd?.call(trimmed) ?? controller.add(trimmed));
+    if (!added || !mounted) return;
 
     final maxSelected = widget.maxSelected;
     if (maxSelected != null && controller.value.length > maxSelected) {
       controller.value = controller.value.sublist(controller.value.length - maxSelected);
     }
-
-    textController.clear();
-    focusNode.requestFocus();
+    if (textController.text == originalText) {
+      textController.clear();
+    }
+    if (widget.unfocusOnSelection && textController.text.isEmpty) {
+      focusNode.unfocus();
+    }
   }
 
   void remove(String value) {
@@ -214,104 +251,104 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
     focusNode.requestFocus();
   }
 
-  void refocusPreservingSelection() {
-    focusNode.requestFocus();
-
-    final selection = lastSelection;
-    if (selection != null && selection.start >= 0 && selection.end >= 0 && selection.end <= textController.text.length) {
-      textController.selection = selection;
+  void onFocusChanged() {
+    if (focusNode.hasFocus) {
+      onTextChanged(force: true);
     } else {
-      textController.selection = TextSelection.collapsed(offset: textController.text.length);
+      closeMenu();
     }
   }
 
-  void scheduleRefocus() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted || !popoverController.isOpen) {
-        return;
-      }
-
-      refocusPreservingSelection();
-
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (!mounted || !popoverController.isOpen) {
-          return;
-        }
-
-        refocusPreservingSelection();
-      });
-    });
-
-    final theme = ShadTheme.of(context);
-    final duration = theme.popoverTheme.reverseDuration ?? const Duration(milliseconds: 200);
-
-    Future.delayed(duration, () {
-      if (!mounted || !popoverController.isOpen) {
-        return;
-      }
-
-      refocusPreservingSelection();
-    });
-  }
-
-  void onTextChanged() {
-    if (_isOffstageMeasurement) {
-      if (popoverController.isOpen) {
-        popoverController.hide();
-      }
-      return;
-    }
-
-    lastSelection = textController.selection;
+  void cancelSearch() {
+    ++seq;
     debounceTimer?.cancel();
+    dropdownMenuItems.value = const [];
+    _navigated = false;
+    selectedOption.value = 0;
+  }
 
-    final query = textController.text.trim();
-    if (query.length < widget.minimumSearchLength) {
+  void closeMenu() {
+    if (popoverController.isOpen) {
       popoverController.hide();
-      debounceTimer = null;
-      return;
+    } else {
+      cancelSearch();
     }
-
-    debounceTimer = Timer(widget.debounceDuration, () {
-      invokeSearch(query);
-    });
   }
 
-  Future<void> invokeSearch(String query) async {
-    if (_isOffstageMeasurement) {
-      if (popoverController.isOpen) {
-        popoverController.hide();
-      }
+  void onTextChanged({bool force = false}) {
+    if (_isOffstageMeasurement || !focusNode.hasFocus) return;
+    final query = textController.text.trim();
+    if (!force && query == lastQuery) return;
+    lastQuery = query;
+
+    // Invalidate old results now, including replies that arrive during debounce.
+    if (query.length < widget.minimumSearchLength || (!force && query.isEmpty)) {
+      closeMenu();
       return;
     }
+    cancelSearch();
+    final request = seq;
+    status.value = _SearchStatus.loading;
+    if (scrollController.hasClients) scrollController.jumpTo(0);
+    final cached = widget.cachedSearch?.call(query);
+    if (cached != null && cached.isNotEmpty) publish(cached);
+    debounceTimer = Timer(query.isEmpty ? Duration.zero : widget.debounceDuration, () => invokeSearch(query, request));
+  }
 
-    final mySeq = ++seq;
-    final results = await widget.search(query);
-
-    if (!mounted || mySeq != seq) {
-      return;
-    }
-
-    final filtered = results.where((e) => !containsSelected(e)).toList();
-    if (filtered.isEmpty) {
-      if (popoverController.isOpen) {
-        popoverController.hide();
-      }
-      return;
-    }
-
+  void publish(List<String> results) {
+    final selected = controller.value.map((item) => item.toLowerCase()).toSet();
+    final filtered = results.where((e) => !selected.contains(e.toLowerCase())).toList();
+    final oldItems = dropdownMenuItems.value;
+    final highlighted = _navigated && selectedOption.value >= 0 && oldItems.isNotEmpty ? oldItems[selectedOption.value] : null;
+    final retained = highlighted == null ? -1 : filtered.indexOf(highlighted);
+    final initial = filtered.isNotEmpty && widget.autoHighlight?.call(filtered.first) == false ? -1 : 0;
     dropdownMenuItems.value = filtered;
+    selectedOption.value = retained < 0 ? initial : retained;
+    _navigated = retained >= 0;
+    if (filtered.isNotEmpty) popoverController.show();
+  }
 
-    if (!popoverController.isOpen) {
+  Future<void> invokeSearch(String query, int request) async {
+    bool current() => mounted && seq == request && !_isOffstageMeasurement && focusNode.hasFocus;
+    if (!current()) return;
+    if (query.isNotEmpty && widget.progressiveSearch != null) popoverController.show();
+    try {
+      final results = await widget.search(
+        query,
+        publish: (items) {
+          if (current()) publish(items);
+        },
+      );
+      if (!current()) return;
+      publish(results);
+      status.value = _SearchStatus.ready;
+      if (dropdownMenuItems.value.isEmpty && (query.isEmpty || widget.progressiveSearch == null)) closeMenu();
+    } on Exception {
+      if (!current()) return;
+      status.value = _SearchStatus.failed;
       popoverController.show();
-      scheduleRefocus();
     }
   }
 
-  void onMenuClose() {
-    if (!popoverController.isOpen) {
-      dropdownMenuItems.value = [];
-      selectedOption.value = 0;
+  void onMenuChanged() {
+    if (popoverController.isOpen) {
+      overlay.show();
+    } else {
+      overlay.hide();
+      cancelSearch();
+    }
+  }
+
+  void scrollToSelection() {
+    if (!scrollController.hasClients || dropdownMenuItems.value.isEmpty || selectedOption.value < 0) return;
+    _navigated = true;
+    final position = scrollController.position;
+    final top = selectedOption.value * widget.itemHeight;
+    final bottom = top + widget.itemHeight + 8;
+    if (top < position.pixels) {
+      scrollController.jumpTo(top);
+    } else if (bottom > position.pixels + position.viewportDimension) {
+      scrollController.jumpTo(min(position.maxScrollExtent, bottom - position.viewportDimension));
     }
   }
 
@@ -324,11 +361,9 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
     super.initState();
 
     textController.addListener(onTextChanged);
-    popoverController.addListener(onMenuClose);
-    dropdownMenuItems.addListener(() {
-      final maxIndex = max(0, dropdownMenuItems.value.length - 1);
-      selectedOption.value = min(selectedOption.value, maxIndex);
-    });
+    focusNode.addListener(onFocusChanged);
+    popoverController.addListener(onMenuChanged);
+    selectedOption.addListener(scrollToSelection);
 
     if (widget.initialValue != null) {
       controller.value = widget.initialValue!;
@@ -341,7 +376,10 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
   void dispose() {
     debounceTimer?.cancel();
     textController.removeListener(onTextChanged);
-    popoverController.removeListener(onMenuClose);
+    focusNode.removeListener(onFocusChanged);
+    popoverController.removeListener(onMenuChanged);
+    scrollController.dispose();
+    status.dispose();
     controller.removeListener(invokeOnChanged);
 
     if (widget.popoverController == null) {
@@ -373,16 +411,125 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
     }
 
     _isOffstageMeasurement = nextIsOffstageMeasurement;
-    if (_isOffstageMeasurement && popoverController.isOpen) {
-      popoverController.hide();
-    }
+    if (_isOffstageMeasurement) closeMenu();
+  }
+
+  Widget _buildStatus(BuildContext context, bool empty) {
+    final theme = ShadTheme.of(context);
+    final failed = status.value == _SearchStatus.failed;
+    final message = switch (status.value) {
+      _SearchStatus.loading => 'Searching…',
+      _SearchStatus.ready => 'No matches',
+      _SearchStatus.failed => empty ? 'Search failed' : 'Some results unavailable',
+    };
+    return SizedBox(
+      height: 44,
+      child: Row(
+        children: [
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(message, style: theme.textTheme.muted, overflow: TextOverflow.ellipsis),
+          ),
+          if (failed) ShadButton.ghost(onPressed: () => onTextChanged(force: true), child: const Text('Retry')),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildOption(BuildContext context, String option, bool highlighted, TextStyle effectiveTextStyle) {
+    final theme = ShadTheme.of(context);
+    final cs = theme.colorScheme;
+    final hoveredBackgroundColor = theme.optionTheme.hoveredBackgroundColor;
+
+    return ShadGestureDetector(
+      key: ValueKey(option),
+      cursor: SystemMouseCursors.click,
+      onTap: () {
+        if (dropdownMenuItems.value.contains(option)) add(option);
+      },
+      child: Container(
+        height: widget.itemHeight,
+        alignment: Alignment.centerLeft,
+        padding: const EdgeInsets.symmetric(horizontal: 8),
+        decoration: BoxDecoration(color: highlighted ? hoveredBackgroundColor : Colors.transparent, borderRadius: BorderRadius.circular(4)),
+        child: IconTheme(
+          data: IconThemeData(color: cs.popoverForeground, size: 16),
+          child: DefaultTextStyle(
+            style: effectiveTextStyle.copyWith(color: cs.popoverForeground),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            child: widget.optionBuilder?.call(context, option) ?? Text(option, overflow: TextOverflow.ellipsis),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSuggestions(BuildContext context, OverlayChildLayoutInfo info, TextStyle effectiveTextStyle) {
+    final cs = ShadTheme.of(context).colorScheme;
+    final rect = MatrixUtils.transformRect(info.childPaintTransform, Offset.zero & info.childSize);
+    final padding = MediaQuery.paddingOf(context);
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom;
+    final viewport = info.overlaySize;
+    const gap = 6.0;
+    final above = rect.top - padding.top - 2 * gap;
+    final below = viewport.height - max(keyboard, padding.bottom) - rect.bottom - 2 * gap;
+    final width = min(max(300.0, rect.width), viewport.width - 2 * gap);
+    if (width <= 0 || max(above, below) <= 0) return const SizedBox.shrink();
+    return ListenableBuilder(
+      listenable: Listenable.merge([dropdownMenuItems, status]),
+      builder: (context, _) {
+        final items = dropdownMenuItems.value;
+        final failed = status.value == _SearchStatus.failed;
+        final showMessage = failed || items.isEmpty;
+        final desiredHeight = min(360.0, items.length * widget.itemHeight + (showMessage ? 44 : 0) + 10);
+        final upwards = below < desiredHeight && above > below;
+        final height = min(desiredHeight, upwards ? above : below);
+        return Stack(
+          children: [
+            Positioned(
+              top: upwards ? rect.top - height - gap : rect.bottom + gap,
+              left: rect.left.clamp(gap, viewport.width - width - gap),
+              width: width,
+              height: height,
+              child: TextFieldTapRegion(
+                groupId: tapRegionGroupId,
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: cs.popover,
+                    border: Border.all(color: cs.border),
+                    borderRadius: BorderRadius.circular(6),
+                    boxShadow: const [BoxShadow(color: Color(0x1A000000), offset: Offset(0, 4), blurRadius: 12)],
+                  ),
+                  child: Focus(
+                    canRequestFocus: false,
+                    descendantsAreFocusable: false,
+                    child: ValueListenableBuilder<int>(
+                      valueListenable: selectedOption,
+                      builder: (context, selected, _) => ListView.builder(
+                        controller: scrollController,
+                        padding: const EdgeInsets.all(4),
+                        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
+                        itemCount: items.length + (showMessage ? 1 : 0),
+                        itemBuilder: (context, index) => index == items.length
+                            ? _buildStatus(context, items.isEmpty)
+                            : _buildOption(context, items[index], index == selected, effectiveTextStyle),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
   }
 
   @override
   Widget build(BuildContext context) {
     final theme = ShadTheme.of(context);
     final cs = theme.colorScheme;
-    final hoveredBackgroundColor = theme.optionTheme.hoveredBackgroundColor;
     final usesSystemAdaptiveToolbar = _usesSystemAdaptiveTextSelectionToolbar();
 
     final effectiveTextStyle = theme.textTheme.muted
@@ -403,175 +550,123 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
     final effectiveConstraints = widget.constraints ?? theme.inputTheme.constraints ?? BoxConstraints(minHeight: maxFontSizeScaled);
     final cursorColor = theme.inputTheme.cursorColor ?? cs.primary;
 
-    return ConstrainedBox(
-      constraints: effectiveConstraints,
-      child: ShadGestureDetector(
-        cursor: SystemMouseCursors.text,
-        onTap: focusNode.requestFocus,
-        child: ShadPopover(
-          anchor: const ShadAnchor(childAlignment: Alignment.topLeft, overlayAlignment: Alignment.bottomLeft, offset: Offset(0, 10)),
-          controller: popoverController,
-          groupId: tapRegionGroupId,
-          areaGroupId: tapRegionGroupId,
-          popover: (context) {
-            return ValueListenableBuilder<List<String>>(
-              valueListenable: dropdownMenuItems,
-              builder: (context, items, child) {
-                final maxHeight = items.length > 10 ? 400.0 : items.length * 40.0;
-
-                return DecoratedBox(
-                  decoration: BoxDecoration(
-                    color: cs.popover,
-                    border: Border.all(color: cs.border),
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxHeight: maxHeight, maxWidth: 300),
-                    child: TextFieldTapRegion(
-                      groupId: tapRegionGroupId,
-                      child: Focus(
-                        canRequestFocus: false,
-                        descendantsAreFocusable: false,
-                        child: ValueListenableBuilder<int>(
-                          valueListenable: selectedOption,
-                          builder: (context, selected, child) {
-                            return ListView.builder(
-                              padding: const EdgeInsets.all(4),
-                              itemCount: items.length,
-                              itemBuilder: (context, index) {
-                                final option = items[index];
-                                final highlight = index == selected;
-
-                                return ShadGestureDetector(
-                                  cursor: SystemMouseCursors.click,
-                                  onTap: () {
-                                    add(option);
-                                    popoverController.hide();
-                                  },
-                                  child: Container(
-                                    height: 40,
-                                    alignment: Alignment.centerLeft,
-                                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                                    decoration: BoxDecoration(
-                                      color: highlight ? hoveredBackgroundColor : Colors.transparent,
-                                      borderRadius: BorderRadius.circular(4),
-                                    ),
-                                    child: IconTheme(
-                                      data: IconThemeData(color: cs.popoverForeground, size: 16),
-                                      child: DefaultTextStyle(
-                                        style: effectiveTextStyle.copyWith(color: cs.popoverForeground),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        child:
-                                            widget.optionBuilder?.call(context, option) ??
-                                            Text(option, textAlign: TextAlign.left, overflow: TextOverflow.ellipsis),
-                                      ),
-                                    ),
-                                  ),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                      ),
-                    ),
-                  ),
-                );
-              },
-            );
+    return Align(
+      alignment: Alignment.topLeft,
+      heightFactor: 1,
+      child: ConstrainedBox(
+        constraints: effectiveConstraints,
+        child: ShadGestureDetector(
+          cursor: SystemMouseCursors.text,
+          onTap: () {
+            if (focusNode.hasFocus && !popoverController.isOpen) {
+              onTextChanged(force: true);
+            } else {
+              focusNode.requestFocus();
+            }
           },
-          child: ListenableBuilder(
-            listenable: focusNode,
-            builder: (context, child) => ShadDecorator(
-              decoration: theme.inputTheme.decoration,
-              focused: focusNode.hasFocus,
-              child: Padding(
-                padding: const EdgeInsets.all(8),
-                child: ValueListenableBuilder<List<String>>(
-                  valueListenable: controller,
-                  builder: (context, selected, child) {
-                    return LayoutBuilder(
-                      builder: (context, constraints) {
-                        final maxLineWidth = constraints.maxWidth;
+          child: OverlayPortal.overlayChildLayoutBuilder(
+            controller: overlay,
+            overlayChildBuilder: (context, info) => _buildSuggestions(context, info, effectiveTextStyle),
+            child: ListenableBuilder(
+              listenable: focusNode,
+              builder: (context, child) => ShadDecorator(
+                decoration: theme.inputTheme.decoration,
+                focused: focusNode.hasFocus,
+                child: Padding(
+                  padding: const EdgeInsets.all(8),
+                  child: ValueListenableBuilder<List<String>>(
+                    valueListenable: controller,
+                    builder: (context, selected, child) {
+                      return LayoutBuilder(
+                        builder: (context, constraints) {
+                          final maxLineWidth = constraints.maxWidth;
 
-                        return Stack(
-                          children: [
-                            if (selected.isEmpty && widget.placeholder != null)
-                              ValueListenableBuilder<TextEditingValue>(
-                                valueListenable: textController,
-                                builder: (context, value, child) => Positioned.fill(
-                                  child: value.text.isEmpty
-                                      ? IgnorePointer(
-                                          child: DefaultTextStyle(style: effectivePlaceholderStyle, child: widget.placeholder!),
-                                        )
-                                      : const SizedBox.shrink(),
+                          return Stack(
+                            children: [
+                              if (selected.isEmpty && widget.placeholder != null)
+                                ValueListenableBuilder<TextEditingValue>(
+                                  valueListenable: textController,
+                                  builder: (context, value, child) => Positioned.fill(
+                                    child: value.text.isEmpty
+                                        ? IgnorePointer(
+                                            child: DefaultTextStyle(style: effectivePlaceholderStyle, child: widget.placeholder!),
+                                          )
+                                        : const SizedBox.shrink(),
+                                  ),
                                 ),
-                              ),
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                crossAxisAlignment: WrapCrossAlignment.center,
-                                children: [
-                                  for (final item in selected)
-                                    ShadBadge(
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        spacing: 4,
-                                        children: [
-                                          DefaultTextStyle(
-                                            style: effectiveTextStyle.copyWith(color: cs.background),
-                                            child: widget.selectedItemBuilder?.call(context, item) ?? Text(item),
-                                          ),
-                                          ShadGestureDetector(
-                                            cursor: SystemMouseCursors.click,
-                                            onTap: () => remove(item),
-                                            child: Icon(LucideIcons.x, size: 16, color: cs.background),
-                                          ),
-                                        ],
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                heightFactor: 1,
+                                child: Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    for (final item in selected)
+                                      ShadBadge(
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          spacing: 4,
+                                          children: [
+                                            Flexible(
+                                              child: DefaultTextStyle(
+                                                style: effectiveTextStyle.copyWith(color: cs.background),
+                                                child:
+                                                    widget.selectedItemBuilder?.call(context, item) ??
+                                                    Text(item, overflow: TextOverflow.ellipsis),
+                                              ),
+                                            ),
+                                            ShadGestureDetector(
+                                              cursor: SystemMouseCursors.click,
+                                              onTap: () => remove(item),
+                                              child: Icon(LucideIcons.x, size: 16, color: cs.background),
+                                            ),
+                                          ],
+                                        ),
                                       ),
-                                    ),
-                                  ConstrainedBox(
-                                    constraints: BoxConstraints(minWidth: 24, maxWidth: maxLineWidth),
-                                    child: IntrinsicWidth(
-                                      child: TextFieldTapRegion(
-                                        groupId: tapRegionGroupId,
-                                        child: Shortcuts(
-                                          shortcuts: shortcuts,
-                                          child: Actions(
-                                            actions: actions,
-                                            child: EditableText(
-                                              key: editableTextKey,
-                                              autofillHints: null,
-                                              autocorrect: false,
-                                              enableSuggestions: false,
-                                              autofocus: _isOffstageMeasurement ? false : (widget.autofocus ?? false),
-                                              backgroundCursorColor: const Color(0xFF9E9E9E),
-                                              cursorColor: cursorColor,
-                                              style: effectiveTextStyle,
-                                              controller: textController,
-                                              focusNode: focusNode,
-                                              groupId: tapRegionGroupId,
-                                              contextMenuBuilder: usesSystemAdaptiveToolbar
-                                                  ? _adaptiveEditableTextContextMenuBuilder
-                                                  : null,
-                                              onTapOutside: usesSystemAdaptiveToolbar ? _adaptiveInputOnTapOutside() : null,
-                                              selectionColor: focusNode.hasFocus ? theme.colorScheme.selection : null,
+                                    ConstrainedBox(
+                                      constraints: BoxConstraints(minWidth: 24, maxWidth: maxLineWidth),
+                                      child: IntrinsicWidth(
+                                        child: TextFieldTapRegion(
+                                          groupId: tapRegionGroupId,
+                                          child: Shortcuts(
+                                            shortcuts: shortcuts,
+                                            child: Actions(
+                                              actions: actions,
+                                              child: EditableText(
+                                                key: editableTextKey,
+                                                autofillHints: null,
+                                                autocorrect: false,
+                                                enableSuggestions: false,
+                                                autofocus: _isOffstageMeasurement ? false : (widget.autofocus ?? false),
+                                                backgroundCursorColor: const Color(0xFF9E9E9E),
+                                                cursorColor: cursorColor,
+                                                style: effectiveTextStyle,
+                                                controller: textController,
+                                                focusNode: focusNode,
+                                                groupId: tapRegionGroupId,
+                                                contextMenuBuilder: usesSystemAdaptiveToolbar
+                                                    ? _adaptiveEditableTextContextMenuBuilder
+                                                    : null,
+                                                onTapOutside: _adaptiveInputOnTapOutside(),
+                                                onEditingComplete: () {},
+                                                onSubmitted: (_) => submit(),
+                                                selectionColor: focusNode.hasFocus ? theme.colorScheme.selection : null,
+                                              ),
                                             ),
                                           ),
                                         ),
                                       ),
                                     ),
-                                  ),
-                                ],
+                                  ],
+                                ),
                               ),
-                            ),
-                          ],
-                        );
-                      },
-                    );
-                  },
+                            ],
+                          );
+                        },
+                      );
+                    },
+                  ),
                 ),
               ),
             ),
