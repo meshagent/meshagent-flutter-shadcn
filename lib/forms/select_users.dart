@@ -204,6 +204,7 @@ class SelectSubjects extends StatefulWidget {
     required this.client,
     required this.projectId,
     required this.onChanged,
+    this.onSubmitted,
     this.allowedTypes = const {SelectSubjectType.user, SelectSubjectType.group},
     this.controller,
     this.textController,
@@ -223,6 +224,7 @@ class SelectSubjects extends StatefulWidget {
     required this.client,
     required this.projectId,
     required this.onChanged,
+    this.onSubmitted,
     this.controller,
     this.textController,
     this.autofocus = false,
@@ -243,6 +245,7 @@ class SelectSubjects extends StatefulWidget {
   final String projectId;
   final Set<SelectSubjectType> allowedTypes;
   final void Function(List<AccessSubject>) onChanged;
+  final VoidCallback? onSubmitted;
   final SelectSubjectsController? controller;
   final TextEditingController? textController;
   final bool autofocus;
@@ -682,6 +685,7 @@ class SelectSubjectsState extends State<SelectSubjects> {
         autofocus: widget.autofocus,
         focusNode: focusNode,
         onChanged: (keys) => widget.onChanged(keys.map(_subjectForKey).toList()),
+        onSubmitted: widget.onSubmitted,
         placeholder:
             widget.placeholder ??
             (widget._projectUsersOnly

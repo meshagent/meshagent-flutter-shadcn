@@ -78,6 +78,7 @@ class MultiSelectAutocomplete extends StatefulWidget {
     this.progressiveSearch,
     this.cachedSearch,
     this.onChanged,
+    this.onSubmitted,
     this.style,
     this.constraints,
     this.autofocus,
@@ -117,6 +118,10 @@ class MultiSelectAutocomplete extends StatefulWidget {
   Future<List<String>> search(String query, {ValueChanged<List<String>>? publish}) =>
       _search?.call(query) ?? progressiveSearch!(query, publish ?? (_) {});
   final ValueChanged<List<String>>? onChanged;
+
+  /// Submits the form on Enter or Done once any pending selection succeeds.
+  /// Tapping a suggestion only changes the selection.
+  final VoidCallback? onSubmitted;
   final TextStyle? style;
   final BoxConstraints? constraints;
   final bool? autofocus;
@@ -205,23 +210,24 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
   };
 
   void submit() {
-    if (!_navigated && widget.preferTypedValue?.call(textController.text.trim()) == true) {
-      add(textController.text);
-      return;
-    }
+    final text = textController.text.trim();
     final items = dropdownMenuItems.value;
     final index = selectedOption.value;
-    if (popoverController.isOpen &&
-        index >= 0 &&
-        index < items.length &&
-        (textController.text.trim().isNotEmpty || _navigated || (status.value == _SearchStatus.ready && items.length == 1))) {
-      add(items[index]);
-    } else if (widget.preferTypedValue == null) {
-      add(textController.text);
+    // Submitting an empty field should not select a suggestion by default.
+    final selectOnlyItem = widget.onSubmitted == null && status.value == _SearchStatus.ready && items.length == 1;
+    if (!_navigated && widget.preferTypedValue?.call(text) == true) {
+      add(text, submit: true);
+    } else if (popoverController.isOpen && index >= 0 && index < items.length && (text.isNotEmpty || _navigated || selectOnlyItem)) {
+      add(items[index], submit: true);
+    } else if (widget.preferTypedValue == null && text.isNotEmpty) {
+      add(text, submit: true);
+    } else if (widget.onSubmitted case final onSubmitted?) {
+      closeMenu();
+      onSubmitted();
     }
   }
 
-  Future<void> add(String value) async {
+  Future<void> add(String value, {bool submit = false}) async {
     final trimmed = value.trim();
     if (trimmed.isEmpty) return;
     final originalText = textController.text;
@@ -239,6 +245,7 @@ class _MultiSelectAutocompleteState extends State<MultiSelectAutocomplete> {
     if (widget.unfocusOnSelection && textController.text.isEmpty) {
       focusNode.unfocus();
     }
+    if (submit) widget.onSubmitted?.call();
   }
 
   void remove(String value) {

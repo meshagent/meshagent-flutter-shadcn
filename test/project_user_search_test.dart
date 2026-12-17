@@ -30,6 +30,7 @@ Widget picker(
   Future<http.Response> Function(http.Request) handle, {
   Set<SelectSubjectType> types = const {SelectSubjectType.user},
   ValueChanged<List<AccessSubject>>? onChanged,
+  VoidCallback? onSubmitted,
   TextEditingController? textController,
   String projectId = 'p',
 }) {
@@ -45,6 +46,7 @@ Widget picker(
             allowedTypes: types,
             allowNewUserEmail: true,
             onChanged: onChanged ?? (_) {},
+            onSubmitted: onSubmitted,
             textController: textController,
           ),
         ),
@@ -55,6 +57,52 @@ Widget picker(
 
 void main() {
   final input = find.byType(EditableText);
+
+  testWidgets('an empty submission ignores the only suggestion and tapping it waits for Done', (tester) async {
+    List<AccessSubject> selected = [];
+    final submissions = <String?>[];
+    await tester.pumpWidget(
+      picker(
+        (_) async => members([alice]),
+        onChanged: (items) => selected = items,
+        onSubmitted: () => submissions.add(selected.firstOrNull?.id),
+      ),
+    );
+    await tester.tap(input);
+    await tester.pumpAndSettle();
+    expect(find.text(aliceLabel), findsOneWidget);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(submissions, [null]);
+
+    await tester.enterText(input, 'ali');
+    await tester.pumpAndSettle();
+    await tester.tap(find.text(aliceLabel));
+    await tester.pumpAndSettle();
+    expect(selected.single.id, 'u1');
+    expect(submissions, [null]);
+    await tester.testTextInput.receiveAction(TextInputAction.done);
+    await tester.pumpAndSettle();
+    expect(submissions, [null, 'u1']);
+  });
+
+  testWidgets('Enter commits the keyboard selection before submitting', (tester) async {
+    List<AccessSubject> selected = [];
+    final submissions = <String>[];
+    await tester.pumpWidget(
+      picker(
+        (_) async => members([alice, bob]),
+        onChanged: (items) => selected = items,
+        onSubmitted: () => submissions.add(selected.single.id),
+      ),
+    );
+    await tester.tap(input);
+    await tester.pumpAndSettle();
+    await tester.sendKeyEvent(LogicalKeyboardKey.arrowDown);
+    await tester.sendKeyEvent(LogicalKeyboardKey.enter);
+    await tester.pumpAndSettle();
+    expect(submissions, ['u2']);
+  });
 
   testWidgets('a space after the first name stays in the field', (tester) async {
     await tester.pumpWidget(picker((_) async => members([alice])));
@@ -283,11 +331,15 @@ void main() {
     expect(find.text(aliceLabel), findsNothing);
   });
 
-  testWidgets('changing input during email verification does not add a stale subject or erase new text', (tester) async {
+  testWidgets('changing input during email verification prevents stale selection and submission', (tester) async {
     final pending = Completer<http.Response>();
     final selections = <AccessSubject>[];
     await tester.pumpWidget(
-      picker((request) async => request.url.path.endsWith('/users') ? members([bob]) : pending.future, onChanged: selections.addAll),
+      picker(
+        (request) async => request.url.path.endsWith('/users') ? members([bob]) : pending.future,
+        onChanged: selections.addAll,
+        onSubmitted: () => fail('The address changed during verification.'),
+      ),
     );
     await tester.enterText(input, 'staff+demo@example.test');
     await tester.sendKeyEvent(LogicalKeyboardKey.enter);
